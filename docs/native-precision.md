@@ -361,3 +361,88 @@ saving. Both layouts can require a full page for a single missing row, and
 the OS may retain different pages between runs. The SSD peaked at 65.85 °C.
 Minimum reported available host memory was 14.83 GiB, with 558 and 768 MiB
 of free VRAM on the two cards. The service used no swap.
+
+## CPU scheduling and repeat runs
+
+The scheduling screen used eight shortened requests from the mixed suite.
+Each trial generated 1,944 timed tokens. This smaller test spends much
+more of its wall time decoding than the full mixed benchmark. Its CPU
+figures apply to these eight requests only.
+
+The original waits averaged 56.39 to 56.67 tokens/s on 19.88 to 19.95
+logical cores. Skipping advance wakeups entirely saved some CPU time but
+fell to 55.76 tokens/s. Changing the pair weights, expert placement
+threshold, draft length price or coordinator sleep showed no consistent
+gain. All 16 trials produced the same answers as their initial control.
+
+The selected profile delays the first CPU wakeup in a split verification
+until the local attention output is available. It reduces idle polling
+from 256 iterations to 32 and limits advance polling to 2,048 iterations.
+Short cached prompts retain their own worker team. This setting measured
+56.54 and 56.49 tokens/s on 19.78 and 19.76 logical cores. The effect was
+small. A full mixed pass with these settings measured 60.27 tokens/s on
+15.35 cores with all 35 answers unchanged.
+
+## Native candidate results on 20 December 2026
+
+We rebuilt the worker without the private parameter controls and restarted
+it on both R9700s. The public source profile selects 2,384 hot GPU slots
+and 12,976 experts in CPU memory. Vision, 256K context, prefix caching and
+DSpark were active. The following two passes ran on the same worker.
+
+| Metric | Pass 1 | Pass 2 | Pooled | Fresh v0.1 control |
+|---|---:|---:|---:|---:|
+| Mixed decode, tokens/s | 60.25 | 60.35 | 60.30 | 59.27 |
+| Uncached code prompt, tokens/s | 1,271.91 | 1,268.68 | 1,270.30 | 1,257.86 |
+| Uncached tool prompt, tokens/s | 1,308.38 | 1,328.76 | 1,318.49 | 1,316.90 |
+| Average logical cores in mixed suite | 15.31 | 15.34 | 15.33 | 15.27 |
+| Worker reads during mixed suite, GiB | 11.52 | 8.36 | 19.88 total | 21.26 total |
+| Worker reads during prompt tests, GiB | 4.07 | <0.01 | 4.07 total | 5.97 total |
+
+The two passes timed 25,914 output tokens in total. Throughput divides
+their count by summed generation time. Each prompt column pools five runs
+per pass with no prefix reuse. The first request after loading reached
+1,018.58 tokens/s. All 35 outputs in each pass matched the original-dense
+test with BF16 Engram, including lengths and stop reasons. The six short
+quality tests passed. The extended coding results were unchanged, including
+the two failures described above.
+
+The mixed workload read 6.46% fewer physical bytes across the two passes
+than the fresh control. We used the worker's Linux read accounting and
+allowed the page cache to warm. Prompt contents, concurrent reads and
+prior cache state matter. The benchmark observed up to 67.85 °C at the
+model SSD, a minimum 15.74 GiB of available RAM, 557 and 768 MiB of free
+VRAM and zero service swap. The CPU figure is a wall-time average across
+the whole mixed suite. It does not impose a hard CPU limit.
+
+| Warm requests | Count | Fixed median ms | Varied median ms | Overall median ms | Overall p95 ms |
+|---|---:|---:|---:|---:|---:|
+| New chat | 40 | 148.49 | 215.30 | 179.57 | 294.78 |
+| Follow-up | 48 | 190.20 | 250.25 | 207.16 | 272.73 |
+| Resume | 8 | 171.96 | 212.62 | 195.81 | 225.24 |
+
+The overall medians met the 200 and 250 ms targets. The varied subset
+alone exceeded both. Requests went through the local client adapter.
+These times exclude home network delay.
+
+### Context and client validation
+
+With 262,136 input tokens and room for eight more, the text retrieval
+fixture returned the expected word after 235.67 seconds. Repeating it
+reused all 262,136 input positions and returned the first answer text
+in 215 ms. Branching from the last 120 positions and switching away and
+back both preserved 262,016 positions. An extra output token correctly
+triggered a context error. This long sequence of tests read 2.77 GiB
+from the SSD with the existing page cache.
+
+All 17 synthetic screenshot and coding workflows passed. The OpenAI and
+Anthropic SDK checks covered streaming, tool calls, structured input
+and image handling. The image-plus-text retrieval test recovered both
+values at 32,760 positions.
+When extended to 262,136 positions it reused 32,640 cached positions,
+produced the same two correct values and took 216.13 seconds to first
+text. An exact repeat reused the full prefix and took 231 ms. The
+over-limit image request was rejected. The image-context sequence read
+4.11 GiB physically. The lowest available memory during the quality,
+cache and image checks was 15.29 GiB of system RAM and 553 and 768 MiB
+of VRAM. These figures apply to this single active request configuration.
