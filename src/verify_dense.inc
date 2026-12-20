@@ -11,7 +11,7 @@ using ds::Stream;
 using ds::widen;
 using ds::narrow;
 
-template<int N> __device__ __forceinline__ void accumulate(float* sums,const State* a,
+template<int N,bool native=false> __device__ __forceinline__ void accumulate(float* sums,const State* a,
         unsigned offset,int k,const float (&coefs)[8]){
     using Values=U __attribute__((ext_vector_type(8)));
     #pragma unroll
@@ -20,13 +20,19 @@ template<int N> __device__ __forceinline__ void accumulate(float* sums,const Sta
         Values v;
         __builtin_memcpy(&v,x+k,sizeof(v));
         #pragma unroll
-        for(int i=0;i<8;i++)sums[t]+=coefs[i]*widen(v[i]);
+        for(int i=0;i<8;i++){
+            // Both multiplicands in the 1214 projections are exactly
+            // representable in BF16. The product fits in FP32.
+            if constexpr(native)sums[t]=__builtin_fmaf(coefs[i],widen(v[i]),sums[t]);
+            else sums[t]+=coefs[i]*widen(v[i]);
+        }
     }
 }
 
+template<int N,int bits> inline constexpr int waves_per_group=(bits==ds::mx8 && N==2)?8:4;
 template<int N,int bits> __global__ void reused(State* a,ds::OutputGroups matrices,
                           unsigned input,unsigned output,int group_step,bool logits){
-    int lane=threadIdx.x%32,r=blockIdx.x*4+threadIdx.x/32;
+    int lane=threadIdx.x%32,r=blockIdx.x*waves_per_group<N,bits>+threadIdx.x/32;
     int group=blockIdx.y;
     Quant w=matrices.w[group];
     if(r>=w.rows)return;
@@ -34,10 +40,14 @@ template<int N,int bits> __global__ void reused(State* a,ds::OutputGroups matric
     output+=group*group_step*sizeof(U);
     float sums[N]={};
     if constexpr(bits==ds::mx8 || bits==ds::bf16_matrix){
+        // Multiple adjacent loads can be in flight before the first
+        // scale reaches the ALUs. Larger groups need more registers.
+        constexpr int roll=bits==ds::bf16_matrix?1:(N<=4?4:2);
+        #pragma unroll roll
         for(int col=lane*8;col<w.width;col+=256){
             float coefs[8];
             ds::native_coefficients<bits>(w,r,col,coefs);
-            accumulate<N>(sums,a,input,col,coefs);
+            accumulate<N,bits==ds::mx8>(sums,a,input,col,coefs);
         }
     }else if constexpr(bits==8){
         for(int t=lane*32;t<w.width;t+=1024){
@@ -115,8 +125,11 @@ template<int N> void project_many(State* a,const Quant* w,unsigned from,unsigned
         g.w[i]=w[i];
     }
     dim3 grid((w->rows+3)/4,count);
-    if(w->bits==ds::mx8)
-        return reused<N,ds::mx8><<<grid,128,0,s>>>(a,g,from,to,w->rows,logits);
+    if(w->bits==ds::mx8){
+        constexpr int waves=waves_per_group<N,ds::mx8>;
+        dim3 native_grid((w->rows+waves-1)/waves,count);
+        return reused<N,ds::mx8><<<native_grid,waves*32,0,s>>>(a,g,from,to,w->rows,logits);
+    }
     if(w->bits==ds::bf16_matrix)
         return reused<N,ds::bf16_matrix><<<grid,128,0,s>>>(a,g,from,to,w->rows,logits);
     if(rows_fast<N>(a,g,count,from,to,logits,s))return;

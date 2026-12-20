@@ -84,11 +84,11 @@ __global__ void native_links(State* __restrict__ a,Quant w,Quant kv,ds::Link lin
     }
     if(r>=w.rows)return;
     float sums[N]={};
-    #pragma unroll 2
+    #pragma unroll 4
     for(int col=lane*8;col<5120;col+=256){
         float v[8];
         ds::native_coefficients<ds::mx8>(w,r,col,v);
-        accumulate<N>(sums,a,from,col,v);
+        accumulate<N,true>(sums,a,from,col,v);
     }
     #pragma unroll
     for(int t=0;t<N;t++){
