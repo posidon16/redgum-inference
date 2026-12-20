@@ -56,7 +56,8 @@ void packpanel(const U*x,U*y,int n,int xs,Stream s){
 }
 void runpanel(const U*x,const U*w,U*y,U*a,U*b,int n,int cols,int k,int xs,int ys,int bs,Stream s){
     packpanel(x,a,n,xs,s);
-    packpanel(w,b,cols,bs,s);
+    // Native projections may have already filled b while decoding.
+    if(w)packpanel(w,b,cols,bs,s);
     panelgemm<4,4,8,3,2><<<dim3((cols+255)/256,(n+63)/64),128,0,s>>>(a,b,y,n,cols,k,xs,ys,bs);
 }
 

@@ -27,6 +27,6 @@ void prompt_expert(Prompt,const B*,int offset,int count,const float*,Stream);
 void prompt_sum(Prompt,Stream);
 void prompt_finish(Prompt,Stream);
 void prompt_last(Prompt,State*,Stream);
-void prompt_dense(Quant,const U*,U*,U*,int,Stream);
+void prompt_dense(Quant,const U*,U*,U*,int,Stream,U* scratch=nullptr);
 }
 

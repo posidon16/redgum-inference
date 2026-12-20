@@ -84,3 +84,18 @@ __global__ void expand_mx8(Quant w,U* out,int first,int count,int pad){
     for(int k=0;k<8;k++)a[k]=narrow(v[k]);
     __builtin_memcpy(out+i+(i>>12)*pad,&a,sizeof(a));
 }
+
+// Write one 16-row by 128-column block directly into the WMMA layout.
+// Each lane reads eight consecutive codes. Adjacent groups of sixteen
+// output vectors cover the same eight columns in sixteen successive rows.
+__global__ void panel_mx8(Quant w,NativeVec* __restrict__ output,int first){
+    int r=threadIdx.x/16,c=threadIdx.x%16;
+    int row=first+blockIdx.y*16+r;
+    int col=blockIdx.x*128+c*8;
+    float values[8];
+    native_coefficients<mx8>(w,row,col,values);
+    NativeVec result;
+    #pragma unroll
+    for(int j=0;j<8;j++)result[j]=narrow(values[j]);
+    output[blockIdx.y*2*w.width+blockIdx.x*256+c*16+r]=result;
+}

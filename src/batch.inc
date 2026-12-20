@@ -88,23 +88,31 @@ static void grouped(Quant w,const U* x,U* out,U* work,int n,int xs,int ys,Stream
     for(int first=0;first<w.rows;first+=step){
         int count=w.rows-first<step?w.rows-first:step;
         int elems=count*w.width,grid=(elems+2047)/2048;
+        // scratch may also contain x. Keep the first 6144*n elements
+        // intact, followed by two disjoint, aligned packed operands.
+        bool panel=scratch && n>=2048 && xs<=6144 && !(xs%16) && !(count%16)
+                   && !((w.width+pd)%16) && count*(w.width+pd)<=n*(30720-13312);
+        if(panel && w.bits==mx8 && !(w.width%128)){
+            auto packed=scratch+13312*n;
+            panel_mx8<<<dim3(w.width/128,count/16),256,0,s>>>(
+                w,reinterpret_cast<NativeVec*>(packed),first);
+            runpanel(x,nullptr,out+first,scratch+6144*n,packed,n,count,w.width,xs,ys,w.width,s);
+            continue;
+        }
         if(w.bits==mx8)expand_mx8<<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
         else if(w.bits==5)expand_dense<5><<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
         if(w.bits==6)expand_dense<6><<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
         if(w.bits==8)expand_dense<8><<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
-        // The first 6144*n elements may contain the source. Both packed
-        // operands are dead before the next use of the expert output slots.
-        if(scratch && n>=2048 && xs<=6144 && !(xs%16) && !(count%16)
-               && !((w.width+pd)%16) && count*(w.width+pd)<=n*(30720-13312)){
+        if(panel){
             runpanel(x,work,out+first,scratch+6144*n,scratch+13312*n,n,count,w.width,xs,ys,w.width+pd,s);
         }else matrix_product(x,work,out+first,n,count,w.width,n>=512?3:n>=64?1:0,s,xs,ys,w.width+pd);
     }
 }
-void prompt_dense(Quant w,const U* x,U* out,U* work,int n,Stream s){
-    grouped(w,x,out,work,n,w.width,w.rows,s);
+void prompt_dense(Quant w,const U* x,U* out,U* work,int n,Stream s,U* scratch){
+    grouped(w,x,out,work,n,w.width,w.rows,s,scratch);
 }
 static void prompt_panels(Prompt p,Quant w,const U* x,U* out,Stream s){
-    grouped(w,x,out,p.weights,p.n,w.width,w.rows,s,p.scratch);
+    prompt_dense(w,x,out,p.weights,p.n,s,p.scratch);
 }
 static void connect_batch(Prompt p,Link l,Stream s){
     collapse<<<dim3(20,p.n),256,0,s>>>(p.f,p.x);

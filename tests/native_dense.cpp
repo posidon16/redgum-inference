@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <vector>
 
+namespace ds {
+void runpanel(const U*,const U*,U*,U*,U*,int,int,int,int,int,int,Stream);
+}
 namespace verify {
 void gram_half(ds::State*,int,ds::Quant,int,ds::Stream);
 void link_trial(ds::State*,int,int,const ds::Layer&,int,ds::Stream);
@@ -86,6 +89,25 @@ void run(int width,int format,std::mt19937& rng){
             check(hipMemcpy(data.data(),work,data.size()*2,hipMemcpyDeviceToHost));
             for(int i=0;i<rows;i++)if(memcmp(data.data()+i*stride,expected.data()+i*width,width*2))
                 throw std::runtime_error("MXFP8 prefill expansion");
+            if(group==0){
+                // Exercise both packed and flat paths on a partial last
+                // row tile. Input aliases the start of the scratch arena.
+                constexpr int n=2049;
+                Buffers large;
+                std::vector<U> inputs(n*width),ref(n*rows),got(n*rows);
+                for(auto& t:inputs)t=bf(float(int(rng()%8193)-4096)/4096);
+                auto scratch=large.copy(std::vector<U>(n*30720));
+                check(hipMemcpy(scratch,inputs.data(),inputs.size()*2,hipMemcpyHostToDevice));
+                auto dest=large.copy(ref);
+                ds::runpanel(scratch,work,dest,scratch+6144*n,scratch+13312*n,
+                             n,rows,width,width,rows,stride,nullptr);
+                check(hipMemcpy(ref.data(),dest,ref.size()*2,hipMemcpyDeviceToHost));
+                check(hipMemset(dest,255,ref.size()*2));
+                check(hipMemset(scratch+13312*n,255,rows*stride*2));
+                ds::prompt_dense(matrix,scratch,dest,work,n,nullptr,scratch);
+                check(hipMemcpy(got.data(),dest,got.size()*2,hipMemcpyDeviceToHost));
+                if(ref!=got)throw std::runtime_error("MXFP8 direct WMMA panels");
+            }
         }
         for(int r=0;r<rows;r++){
             float acc[batch][32]{};
