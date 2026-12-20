@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools/conversion'))
 import migrate as m
+import check_native as cn
 
 
 class Retirement(unittest.TestCase):
@@ -90,6 +91,27 @@ class Retirement(unittest.TestCase):
             self.assertEqual(set(released),set(range(4)))
             self.assertEqual(out.tell(),0)
             self.assertEqual(os.fstat(out.fileno()).st_size,5*4096)
+
+    def test_independent_table_readback(self):
+        table=self.root/'engram.rge'
+        counts=(17,25)
+        for packing in (0,15):
+            expected=[]
+            data=bytearray(m.preamble(counts,packing))
+            for layer,n in enumerate(counts):
+                for start in range(0,n,15):
+                    rows=min(15,n-start)
+                    codes=bytes([layer+start])*256*rows
+                    scales=bytes([117])*8*rows
+                    expected.append(m.sha(codes+scales))
+                    data.extend(m.pack_rows(codes,scales,packing)[0])
+            with patch.object(cn,'COUNTS',counts),patch.object(cn,'ROWS',15):
+                table.write_bytes(data)
+                cn.verify_table(table,packing,expected)
+                for bad in (data[:-1],data+b'x',data[:4352]+b'x'+data[4353:]):
+                    table.write_bytes(bad)
+                    with self.assertRaises(ValueError):
+                        cn.verify_table(table,packing,expected)
 
     def test_refuse_overwrite(self):
         (self.root/'core.rgm').write_bytes(b'untouched')
