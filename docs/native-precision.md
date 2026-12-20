@@ -256,3 +256,35 @@ for rank in 0 1; do
     ROCR_VISIBLE_DEVICES=$rank build/bin/native_draft "$DRAFT" "$rank"
 done
 ```
+
+### Verifier and prefill microbenchmarks
+
+On gfx1201 the fused input and shared gate kernels combine two jobs. One
+set of waves calculates residual stream mixing, while another consumes
+MXFP8 projections. The two paths share a register budget. Reading the
+link coefficient before widening its input, reducing link loop unrolling
+from 16 to 8 and giving adjacent blocks contiguous projection rows all
+helped. The first integration missed the load ordering change, and the
+small benchmark caught the lost speedup before the full run.
+
+The following are sums of the median kernel times in microseconds for
+one layer's attention input and shared gate. Each comparison used rotating
+buffers, 15 shuffled passes, identical data and exact output comparisons.
+
+| Rank | Positions | Initial MXFP8 | Revised MXFP8 |
+|---|---:|---:|---:|
+| 0 | 2 | 76.3 | 49.7 |
+| 0 | 3 | 72.1 | 52.4 |
+| 0 | 4 | 69.5 | 54.9 |
+| 1 | 2 | 72.0 | 45.0 |
+| 1 | 3 | 68.5 | 48.2 |
+| 1 | 4 | 66.3 | 50.1 |
+
+In prefill, eligible batches of 2,048 or more positions now write the
+expanded BF16 values directly into the 16 by 16 layout consumed by the
+WMMA instructions. This avoids an intermediate write and read. Adding
+the isolated median times for preparing the ten projection matrices per
+layer gave 715 to 338 µs on rank 0 and 688 to 324 µs on rank 1. This
+excludes matrix multiplication, attention, routing and expert execution.
+The numerical test compares both packing paths at 2,049 positions with the
+input at the start of the scratch arena, including a partial last tile.
