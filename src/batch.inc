@@ -218,6 +218,16 @@ void prompt_attention(Prompt p,const Layer& l,Stream s){
     pack_4096<<<dim3(2,p.n),256,0,s>>>(p.temp,4096,p.scratch,stride);
     grouped(l.ob,p.scratch,p.partial,p.weights,p.n,stride,5120,s,p.scratch);
 }
+__global__ void choose_image(Prompt p,const float* text,const float* vision,const B* mask){
+    int t=blockIdx.x;
+    choose_body<true>(p.score+t*384,p.route+t,mask[t]?vision:text,p.x,nullptr);
+}
+void vision_route(Prompt p,const Layer& l,Stream s,const float* bias,const B* mask){
+    residual<<<dim3(20,p.n),256,0,s>>>(p.f,p.peer,p.partial);
+    connect_batch(p,l.ffn,s);
+    launch_router<8,4>(p,l,s);
+    choose_image<<<p.n,384,0,s>>>(p,l.correction,bias,mask);
+}
 void prompt_route(Prompt p,const Layer& l,Stream s){
     residual<<<dim3(20,p.n),256,0,s>>>(p.f,p.peer,p.partial);
     connect_batch(p,l.ffn,s);

@@ -1,0 +1,3 @@
+-r requirements.txt
+numpy>=2.2,<3
+Pillow>=12.2,<14

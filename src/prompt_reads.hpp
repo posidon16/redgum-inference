@@ -34,6 +34,7 @@ class PromptReads{
                 for(;;){
                     int t=cursor.fetch_add(1,std::memory_order_relaxed);
                     if(t>=count)break;
+                    if(tokens[start+t]==129264){rows[t].fill(0);continue;}
                     auto id=table.address(layer,tokens.first(start+t+1));
                     table.read(id,rows[t]);
                 }

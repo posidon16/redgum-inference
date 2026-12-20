@@ -1,10 +1,12 @@
-"""Redgum loopback adapter for OpenCode. Never executes tools."""
+"""Redgum loopback adapter for Chat Completions, Responses and Messages. Never executes tools."""
 import http.client, ipaddress, json, os, re, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from jinja2.exceptions import TemplateError
 
 import serve
+import vision_input
+import protocols
 
 HOST='127.0.0.1'
 LAN=ipaddress.ip_network('127.0.0.1/32')
@@ -15,7 +17,7 @@ START='<｜DSML｜ calls>'
 END='</｜DSML｜ calls>'
 INVOKE=re.compile(r'<｜DSML｜ invoke name="([^"]+)">\s*(.*?)</｜DSML｜ invoke>',re.S)
 PARAM=re.compile(r'<｜DSML｜ parameter name="([^"]+)" string="(true|false)">(.*?)</｜DSML｜ parameter>',re.S)
-LIMIT=8*1024*1024
+LIMIT=24*1024*1024
 BUSY=threading.BoundedSemaphore(4)
 
 def parse_block(text,names):
@@ -46,31 +48,63 @@ def prepare(body):
     messages=body.get('messages')
     if not isinstance(messages,list) or not messages:raise ValueError("Messages required")
     tools=body.get('tools') or []
+    if body.get('tool_choice') not in (None,'none','auto'):
+        raise ValueError("Only auto and none tool choices supported")
     if body.get('tool_choice')=='none':tools=[]
     if not isinstance(tools,list):raise ValueError('Expected function tools')
     names=set()
     for tool in tools:
         if tool['type']!='function':raise ValueError('Only function tools are supported')
         names.add(tool['function']['name'])
+    images=[]
+    image_tag=None
     for m in messages:
+        if "content_blocks" in m:raise ValueError("Use standard content parts")
         if m['role']=='developer':m['role']='system'
         if m['role'] not in ('system','user','assistant','tool'):raise ValueError('Invalid message role')
         content=m.get('content') or ''
         if isinstance(content,list):
-            if any(p.get('type')!='text' for p in content):raise ValueError('Text only')
-            content='\n'.join(p['text'] for p in content)
-        if not isinstance(content,str):raise ValueError('Expected text')
+            parts=[]
+            for part in content:
+                if part.get("type")=="text" and isinstance(part.get("text"),str):
+                    parts.append(dict(type="text",text=part["text"]))
+                elif m["role"] in ("user","tool") and part.get("type") in ("image_url","image"):
+                    images.append(vision_input.inline(part))
+                    # The pinned template sorts parallel tool results. Track
+                    # each occurrence through that sort before binding pixels.
+                    if image_tag is None:image_tag=secrets.token_hex(16)
+                    parts.append(dict(type="text",text=f"{image_tag}_{len(images)}_"))
+                else:raise ValueError("Unsupported message part")
+            content='\n'.join(p['text'] for p in parts)
+        elif not isinstance(content,str):raise ValueError('Expected text')
         m['content']=content
         for tc in m.get('tool_calls') or []:
             fn=tc['function']
             if isinstance(fn['arguments'],str):fn['arguments']=json.loads(fn['arguments'] or '{}')
             if not isinstance(fn['arguments'],dict):raise ValueError('Invalid call arguments')
     prompt=RENDER.template.render(messages=messages,tools=tools,enable_thinking=False,add_generation_prompt=True)
+    if images:
+        order=[]
+        def marker(m):
+            order.append(int(m[1])-1)
+            return "<｜deepseek_image｜>"
+        prompt=re.sub(image_tag+r"_(\d+)_",marker,prompt)
+        if sorted(order)!=list(range(len(images))):raise ValueError("Image ordering failed")
+        images=[images[i] for i in order]
     ids=RENDER.ids(prompt)
     data={k:v for k,v in body.items() if k in {'model','temperature','seed','top_p','n','max_tokens','max_completion_tokens'}}
     if 'max_tokens' not in data and 'max_completion_tokens' not in data:
-        data['max_tokens']=min(8192,serve.MAX_CTX-len(ids))
+        remaining=serve.MAX_CTX-len(ids)
+        if images and remaining<8192+1023*len(images):
+            # Count real spans near the boundary. The internal frontend
+            # always enforces the final budget after decoding.
+            remaining=serve.MAX_CTX-vision_input.prompt_length(ids,images)
+        data['max_tokens']=min(8192,remaining)
     data.update(prompt=ids,stream=True,stream_options=dict(include_usage=True))
+    if images:
+        if len(images)>vision_input.MAX_IMAGES or ids.count(vision_input.IMAGE)!=len(images):
+            raise ValueError("Invalid image count")
+        data["redgum_images"]=images
     return data,names
 
 # Optional bounded diagnostics. No prompts, outputs, tool names or headers.
@@ -121,7 +155,10 @@ class Chat(BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-    def error(self,status,msg):self.reply(status,dict(error=dict(message=msg,type='invalid_request_error')))
+    def error(self,status,msg):
+        body=dict(error=dict(message=msg,type="invalid_request_error"))
+        if self.path in (protocols.MESSAGES,protocols.COUNT):body["type"]="error"
+        self.reply(status,body)
     def allowed(self):
         return self.headers.get('Host','').split(':')[0]==HOST and not self.headers.get('Origin')
     def do_GET(self):
@@ -136,8 +173,10 @@ class Chat(BaseHTTPRequestHandler):
         except (OSError,http.client.HTTPException):self.error(503,'Worker unavailable')
         finally:conn.close()
     def do_POST(self):
+        self.path=self.path.partition("?")[0]
         if not self.allowed():return self.error(403,'Local clients only')
-        if self.path!='/v1/chat/completions':return self.error(404,'Use /v1/chat/completions')
+        if self.path not in (protocols.CHAT,protocols.RESPONSES,protocols.MESSAGES,protocols.COUNT):
+            return self.error(404,'Unknown path')
         if not BUSY.acquire(False):return self.error(429,'Server busy')
         conn=http.client.HTTPConnection('127.0.0.1',18081,timeout=3600)
         self.started=False
@@ -147,9 +186,17 @@ class Chat(BaseHTTPRequestHandler):
         if self.measure:print(f"ttft start id={self.trace}",flush=True)
         try:
             size=int(self.headers.get('Content-Length','0'))
-            if not 0<size<=LIMIT:return self.error(413,'Expected up to 8 MiB')
+            if not 0<size<=LIMIT:return self.error(413,'Expected up to 24 MiB')
             body=json.loads(self.rfile.read(size))
+            if not isinstance(body,dict):raise ValueError('Expected object')
+            body=protocols.normalize(self.path,body)
+            if type(body.get("stream",False)) is not bool:raise ValueError("Invalid stream")
             data,names=prepare(body)
+            self.input_count=len(data['prompt'])
+            if self.path in (protocols.MESSAGES,protocols.COUNT) and 'redgum_images' in data:
+                self.input_count=vision_input.prompt_length(data['prompt'],data['redgum_images'])
+            if self.path==protocols.COUNT:
+                return self.reply(200,dict(input_tokens=self.input_count))
             self.prepared=time.monotonic()
             conn.request('POST','/v1/completions',json.dumps(data,ensure_ascii=False).encode(),{'Content-Type':'application/json'})
             res=conn.getresponse()
@@ -174,6 +221,7 @@ class Chat(BaseHTTPRequestHandler):
             self.forward(body,names,res,events)
     def forward(self,body,names,res,events):
         stream=events is not None
+        wire=None if self.path==protocols.CHAT else protocols.Output(self.path,serve.NAME,events,self.input_count,body["_names"])
         info=dict(id='chatcmpl-'+secrets.token_hex(12),created=int(time.time()),model=serve.NAME,
                   object='chat.completion.chunk' if stream else 'chat.completion')
         def send(obj):
@@ -192,9 +240,10 @@ class Chat(BaseHTTPRequestHandler):
         out=[]
         def emit(s):
             if not s:return
-            if stream:delta(dict(content=s))
+            if wire:wire.write(s)
+            elif stream:delta(dict(content=s))
             else:out.append(s)
-        if stream:
+        if stream and not wire:
             delta(dict(role='assistant',content=''))
         pending=''
         reason=usage=None
@@ -204,7 +253,8 @@ class Chat(BaseHTTPRequestHandler):
             if line.strip()==b'data: [DONE]':break
             part=json.loads(line[6:])
             if 'error' in part:
-                if stream:send(part)
+                if wire and stream:wire.send("error",error=part["error"])
+                elif stream:send(part)
                 else:self.reply(503,part)
                 return
             if 'usage' in part:
@@ -228,6 +278,10 @@ class Chat(BaseHTTPRequestHandler):
         calls=parse_block(pending,names) if names and reason=='stop' else []
         if calls:reason='tool_calls'
         else:emit(pending)
+        if wire:
+            result=wire.finish(reason,usage,calls)
+            if not stream:self.reply(200,result)
+            return
         if stream:
             for i,call in enumerate(calls):delta(dict(tool_calls=[dict(call,index=i)]))
             delta({},reason)
@@ -253,5 +307,5 @@ class LocalNet(ThreadingHTTPServer):
 
 if __name__=='__main__':
     with LocalNet((HOST,PORT),Chat) as server:
-        print('Redgum OpenCode endpoint',HOST,PORT,flush=True)
+        print('Redgum coding assistant endpoint',HOST,PORT,flush=True)
         server.serve_forever()

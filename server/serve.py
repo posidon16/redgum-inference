@@ -1,6 +1,8 @@
 """Local single-sequence OpenAI Chat Completions and Completions frontend."""
 import argparse, json, os, secrets, subprocess, threading, time
 from pathlib import Path
+import vision_input
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from jinja2.exceptions import TemplateError
@@ -61,6 +63,11 @@ class Formatter:
 
 class Worker:
     def __init__(self,model,workers,slots):
+        self.vision=bool(os.environ.get("REDGUM_VISION"))
+        if self.vision:
+            # Preprocessing uses elementwise arithmetic only.
+            os.environ["OPENBLAS_NUM_THREADS"]="1"
+            vision_input.verify(os.environ["REDGUM_VISION"])
         rd,wr=os.pipe()
         self.lock=threading.Lock()
         self.reader=os.fdopen(rd,'r')
@@ -99,14 +106,22 @@ class Worker:
         finally:
             self.reader.close()
             print(f"worker shutdown seconds={time.monotonic()-start:.3f} rc={self.proc.returncode}",flush=True)
-    def generate(self,request,emit,*,reuse=True):
+    def generate(self,request,emit,*,reuse=True,images=()):
         ids,limit,temp,p,seed=request
         with self.lock:
             if not reuse:print('clear_prefix',file=self.proc.stdin)
-            print(len(ids),limit,temp,p,seed,*ids,file=self.proc.stdin,flush=True)
+            meta=[len(images)] if images else []
+            for pos,image in images:meta.extend((pos,image.h,image.w,image.digest))
+            print(len(ids),limit,temp,p,seed,*ids,*meta,file=self.proc.stdin,flush=True)
             reason='length'
             for count in range(1,limit+1):
                 line=self.reader.readline()
+                while line.startswith("patch "):
+                    index=int(line.split()[1])
+                    if count!=1 or not 0<=index<len(images):raise RuntimeError("Invalid patch request")
+                    self.proc.stdin.buffer.write(images[index][1].data)
+                    self.proc.stdin.buffer.flush()
+                    line=self.reader.readline()
                 if not line:raise RuntimeError('Inference process exited')
                 token=int(line)
                 more=False
@@ -137,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
             ok=self.server.worker.proc.poll() is None
             return self.respond({'status':'ok' if ok else 'down'},200 if ok else 503)
         if self.path=='/v1/models':
-            return self.respond({'object':'list','data':[{'id':NAME,'object':'model','owned_by':'local','max_model_len':MAX_CTX,'created':self.server.created}]})
+            return self.respond({'object':'list','data':[{'id':NAME,'object':'model','owned_by':'local','max_model_len':MAX_CTX,'multimodal':self.server.worker.vision,'created':self.server.created}]})
         self.respond({'error':{'message':'Unknown endpoint'}},404)
     def do_POST(self):
         chat=self.path=='/v1/chat/completions'
@@ -146,9 +161,17 @@ class Handler(BaseHTTPRequestHandler):
         fmt=self.server.fmt
         try:
             n=int(self.headers.get('Content-Length','0'))
-            check(0<n<=8388608,'Request must be 1 byte to 8 MiB')
+            check(0<n<=33554432,'Request must be 1 byte to 32 MiB')
             d=json.loads(self.rfile.read(n))
             request,thinking=fmt.parse(d,chat)
+            images=()
+            if "redgum_images" in d:
+                check(not chat and self.server.worker.vision,"Vision is disabled on this worker")
+                ids,images=vision_input.expand(request[0],d["redgum_images"])
+                check(len(ids)+request[1]<=MAX_CTX,"Image spans exceed the context limit")
+                request=(ids,*request[1:])
+            elif self.server.worker.vision:
+                check(vision_input.IMAGE not in request[0],"Unbound image placeholder")
         except (ValueError,TypeError,TemplateError,OverflowError,RecursionError) as e:
             return self.respond({'error':{'message':str(e),'type':'invalid_request_error'}},400)
         stream=d.get('stream',False)
@@ -193,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
                 fragment(s)
                 pending.clear()
         try:
-            count,reason,timing=self.server.worker.generate(request,emit,reuse=d.get("cache_prompt",True))
+            count,reason,timing=self.server.worker.generate(request,emit,images=images,reuse=d.get("cache_prompt",True))
             flush()
             n=len(request[0])
             usage={'prompt_tokens':n,'completion_tokens':count,'total_tokens':n+count}

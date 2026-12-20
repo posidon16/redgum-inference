@@ -21,6 +21,7 @@ void capture_prompt_mean(U*,Prompt,int,Stream);
 void prompt_begin(Prompt,Stream);
 void prompt_attention(Prompt,const Layer&,Stream);
 void prompt_route(Prompt,const Layer&,Stream);
+void vision_route(Prompt,const Layer&,Stream,const float*,const B*);
 void prompt_shared(Prompt,const Layer&,const float*,Stream);
 void prompt_expert(Prompt,const B*,int offset,int count,const float*,Stream);
 void prompt_sum(Prompt,Stream);

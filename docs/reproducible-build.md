@@ -21,7 +21,7 @@ The last term contributes at most 24, so it never advances the field number. Eac
 
 ## Reproduce the checks
 
-Set `SDK` in the environment to the absolute path of the ROCm SDK. The rebuild check compiles in fresh scratch directories under `build/` and compares all three HIP objects and the final worker. It does not load the model or use a GPU. Keep the SDK location fixed because the runtime library path is embedded in the executable.
+Set `SDK` in the environment to the absolute path of the ROCm SDK. The rebuild check compiles in fresh scratch directories under `build/` and compares all four HIP objects, including vision, and the final worker. It does not load the model or use a GPU. Keep the SDK location fixed because the runtime library path is embedded in the executable.
 
 ```sh
 export SDK=/opt/rocm

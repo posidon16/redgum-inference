@@ -427,6 +427,13 @@ int main(int argc,char** argv)try{
             run.cpu[r].swap(prompt_team[r]);
         }
     };
+    std::unique_ptr<Vision> vision;
+    if(auto name=std::getenv("REDGUM_VISION")){
+        require(batch.part[0]->arena && batch.part[0]->arena->fixed>=vit::workspace_bytes &&
+                (batch.part[0]->p.mode&4) && run.c[0]->layer[0].router_bf,"unsupported vision profile");
+        vision=std::make_unique<Vision>(name);
+        run.eng.enable_vision();
+    }
     fprintf(out,"ready\n");fflush(out);
     std::string line;
     StageTiming generation;
@@ -525,7 +532,18 @@ int main(int argc,char** argv)try{
         int best=-1;
         std::vector<int> ids(n);
         for(int& id:ids)require(bool(in>>id),"missing input");
-        int reused=prefix?prefix->begin(ids,max_tokens,best):0;
+        VisualRows images;
+        int count=0;
+        if(in>>count){
+            require(vision && count>0 && count<=8,"vision request");
+            // The fixed prompt arena held temporary decode slots. Invalidate
+            // that loan before the encoder can overwrite its contents.
+            retained=false;
+            auto& d=*batch.part[0];
+            d.c.sync();
+            vision->read(images,in,std::cin,out,ids,count,d.c,d.arena->base);
+        }
+        int reused=prefix?prefix->begin(ids,max_tokens,best,images.identity,images.end):0;
         const bool carry=reset_heat && reused>=2048 && n-reused<=150;
         if(reset_heat)source.heat.retain(carry?.85f:0.f);
         // Only a qualifying short append can consume the previous
@@ -535,7 +553,10 @@ int main(int argc,char** argv)try{
         retained=false;
         int start=reused;
         if(start<n){
-            if(prefix && n-start<=150){
+            if(images.end>start){
+                require(start==0,"partial vision history");
+                best=batch.forward(ids,grouped,0,prefix.get(),&images);
+            }else if(prefix && n-start<=150){
                 auto rows=std::span<const int>(ids).subspan(start);
 #ifdef FLASH_CLAMP
                 place_producers(true);

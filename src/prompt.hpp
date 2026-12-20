@@ -7,6 +7,7 @@
 #include "workspace.hpp"
 #include "prompt_reads.hpp"
 #include "prefix_cache.hpp"
+#include "vision.hpp"
 
 namespace flash {
 struct Chunk {
@@ -69,9 +70,17 @@ struct Chunk {
         if(cache)cache->capture(c,p,l);
         c.get(partial,p.partial,p.n*hidden);
     }
-    void route(int l,const u16* peer){
+    void route(int l,const u16* peer,const VisualRows* visual=nullptr){
         c.select();c.put(p.peer,peer,p.n*hidden);
-        ds::prompt_route(p,c.layer[l],c.stream);
+        if(visual){
+            require(c.layer[l].router_bf && (p.mode&4),"visual routing requires BF16 prompt mode");
+            // The projection staging area is idle until the next layer.
+            auto bias=reinterpret_cast<float*>(p.weights);
+            auto mask=reinterpret_cast<u8*>(bias+experts);
+            c.put(bias,visual->bias+l*experts,experts);
+            c.put(mask,visual->flags.data()+p.start,p.n);
+            ds::vision_route(p,c.layer[l],c.stream,bias,mask);
+        }else ds::prompt_route(p,c.layer[l],c.stream);
         c.get(choices,p.route,p.n);
     }
     void finish(const u16* peer){
@@ -132,7 +141,7 @@ struct PromptRunner {
         }
         ds::prompt_sum(p,c.stream);c.get(d.partial,p.partial,p.n*hidden);
     }
-    template<class Source>int forward(std::span<const int> ids,Source& source,int start=0,PrefixCache* cache=nullptr){
+    template<class Source>int forward(std::span<const int> ids,Source& source,int start=0,PrefixCache* cache=nullptr,const VisualRows* images=nullptr){
         require(ids.size() && ids.size()<=flash256::capacity,"prompt length");
         require(start>=0 && start<int(ids.size()) && start%2==0,"prompt offset");
         if(!start)run.tokens.clear();
@@ -155,6 +164,7 @@ struct PromptRunner {
                     continue;
                 }
                 reference::parallel(count,[&](int t){
+                    if(images && images->flags[offset+t]){rows[offset+t-base].fill(0);return;}
                     auto address=run.eng.address(layer,ids.first(offset+t+1));
                     run.eng.read(address,rows[offset+t-base]);
                 });
@@ -187,7 +197,12 @@ struct PromptRunner {
             int n=std::min(capacity,int(ids.size())-base);
             if(cache)cache->plan(base,n);
             run.tokens.insert(run.tokens.end(),ids.begin()+base,ids.begin()+base+n);
+            const VisualRows* visual=images && base<images->end?images:nullptr;
             reference::parallel(n,[&](int t){
+                if(visual && visual->flags[base+t]){
+                    embeddings[t]=*visual->rows[base+t];
+                    return;
+                }
                 for(int i=0;i<hidden;i++)
                     embeddings[t][i]=bf(run.embed.value(ids[base+t]*size_t(hidden)+i));
             });
@@ -210,7 +225,7 @@ struct PromptRunner {
                     int next=l==1?base:base+capacity;
                     if(next<int(ids.size()))lookahead=std::async(std::launch::async,read_rows,next,l==1?14:1);
                 }
-                run.both([&](int r){part[r]->route(l,part[1-r]->partial);});
+                run.both([&](int r){part[r]->route(l,part[1-r]->partial,visual);});
                 Groups g(*part[0],*part[1]);
                 active+=g.active;assignments+=g.starts.back();tick(2);
                 source.before(l,g);tick(3);

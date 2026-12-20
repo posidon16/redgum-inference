@@ -11,12 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def build_once(directory):
     shutil.copyfile(ROOT / "Makefile", directory / "Makefile")
-    for name in ("src", "tests", "profiles"):
+    for name in ("src", "tests", "profiles", "vision"):
         shutil.copytree(ROOT / name, directory / name, ignore=shutil.ignore_patterns("__pycache__"))
     subprocess.run(["make", "-s", "-j1", "all"], cwd=directory, check=True)
     return {
         name: hashlib.sha256((directory / "build/bin" / name).read_bytes()).hexdigest()
-        for name in ("spark_device.o", "prefill.o", "upload.o", "worker")
+        for name in ("spark_device.o", "prefill.o", "upload.o", "vision.o", "worker")
     }
 
 

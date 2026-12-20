@@ -21,6 +21,7 @@ class PrefixCache {
     static constexpr int slots=10;
     Mark marks[slots];
     std::vector<int> history;
+    std::string visual_key;
     Runner& run;
     struct Cut {int end; Mark* mark;};
     std::vector<Cut> cuts;
@@ -82,6 +83,7 @@ class PrefixCache {
     };
     struct Branch {
         std::vector<int> ids;
+        std::string visual_key;
         std::vector<u16> rows[2];
         std::vector<Frame> frames;
     };
@@ -137,7 +139,7 @@ class PrefixCache {
         if(last<=anchor)return;
         if(parked.size()==3)parked.erase(parked.begin());
         auto& b=parked.emplace_back();
-        b.ids=history;
+        b.ids=history;b.visual_key=visual_key;
         for(auto& m:marks)if(m.n && (m.n==anchor || m.n==last || m.n==last-saved_rows || m.n==prompt))
             b.frames.push_back(Frame{m.n,m.best,{}});
         transfer(b,true);
@@ -152,7 +154,7 @@ public:
     void clear(){
         require(!protected_rows,"active protected request");
         cuts.clear();
-        history.clear();parked.clear();anchor=0;saved_rows=0;preview_rows=0;
+        history.clear();visual_key.clear();parked.clear();anchor=0;saved_rows=0;preview_rows=0;
         for(auto& m:marks)m.n=0;
     }
     explicit PrefixCache(Runner& r):run(r){
@@ -167,19 +169,19 @@ public:
     }
     // An exact prompt hit needs its logits as well as attention state.
     // Intermediate marks and generated histories never provide logits.
-    int begin(std::span<const int> ids,int limit,int& best){
+    int begin(std::span<const int> ids,int limit,int& best,const std::string& key={},int image_end=0){
         cuts.clear();
         run.tokens.clear();
         int length=int(ids.size());
         int common=std::mismatch(history.begin(),history.end(),ids.begin(),ids.end()).first-history.begin();
         Mark* hit=nullptr;
         for(auto& m:marks)
-            if(m.n && m.n<=common && (m.n<length || m.best>=0) && (!hit || m.n>hit->n))hit=&m;
+            if(m.n && m.n>=image_end && m.n<=common && key==visual_key && (m.n<length || m.best>=0) && (!hit || m.n>hit->n))hit=&m;
         int depth=hit?hit->n:0,chosen_index=-1;
         for(int i=0;i<int(parked.size());i++){
             auto& b=parked[i];
             int same=std::mismatch(b.ids.begin(),b.ids.end(),ids.begin(),ids.end()).first-b.ids.begin();
-            for(auto& f:b.frames)if(f.n>depth && f.n<=same && (f.n<length || f.best>=0)){
+            for(auto& f:b.frames)if(f.n>depth && f.n>=image_end && f.n<=same && b.visual_key==key && (f.n<length || f.best>=0)){
                 depth=f.n;chosen_index=i;
             }
         }
@@ -193,10 +195,11 @@ public:
             hit=std::find_if(std::begin(marks),std::end(marks),[&](auto& m){return m.n==depth;});
             require(hit!=std::end(marks),"restore branch depth");
         }else if(length>=2048 && anchor && depth<=anchor && common<=anchor+8)park();
-        if(!hit && length<2048 && history.size()>=2048 && length+limit<=32768){
+        if(!hit && !image_end && length<2048 && history.size()>=2048 && length+limit<=32768){
             protected_rows=std::min<int>(length+limit,history.size());
             protect(true);
         }else{
+            visual_key=key;
             // The first user marker follows the common system and tool
             // instructions. Cut on an even position for compressed pairs.
             auto user=std::find(ids.begin(),ids.end(),128803);
@@ -241,7 +244,7 @@ public:
     }
     void snapshot(int best,int trial_start=-1){
         int n=int(run.tokens.size());
-        if(protected_rows || n<256)return;
+        if(protected_rows || (n<256 && visual_key.empty()))return;
         auto& m=assign(n,best);
         run.both([&](int r){
             auto& d=m.rank[r];auto& c=*run.c[r];c.select();

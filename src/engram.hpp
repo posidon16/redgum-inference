@@ -40,6 +40,7 @@ public:
         }
         require(base==table.shape[0],"Engram coverage");
     }
+    void enable_vision(){map.at(129264)=map.at(2);}
     Rows address(int layer,std::span<const int> tokens)const{
         if((layer!=1 && layer!=14) || tokens.empty())throw std::invalid_argument("Engram request");
         const auto& s=spec[layer==14];

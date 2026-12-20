@@ -9,14 +9,17 @@ HIPFLAGS := --rocm-path=$(SDK) --offload-arch=gfx1201 -std=c++20
 HOSTFLAGS := -std=c++20 -march=znver2 -O3 -ffp-contract=off -Wall -Wextra -Werror -pthread -Isrc \
              -DFLASH_PACK_SCALES=1 -DFLASH_MAPPED_UPLOAD=1 -DFLASH_PAIR_ROWS=1 -DFLASH_CLAMP=1 \
              -DFLASH_SPARK=1 -D__HIP_PLATFORM_AMD__=1 -isystem $(SDK)/include
-HEADERS := $(wildcard src/*.hpp src/*.h src/*.inc tests/*.hpp)
-OBJECTS := $(BIN)/spark_device.o $(BIN)/prefill.o $(BIN)/upload.o
+HEADERS := vision/encoder.h $(wildcard src/*.hpp src/*.h src/*.inc tests/*.hpp)
+OBJECTS := $(BIN)/spark_device.o $(BIN)/prefill.o $(BIN)/upload.o $(BIN)/vision.o
 
 .PHONY: all
 all: $(BIN)/worker build/fixtures/order
 
 $(BIN):
 	mkdir -p $@
+
+$(BIN)/vision.o: vision/encoder.hip vision/encoder.h Makefile | $(BIN)
+	$(HIP) $(HIPFLAGS) -ffp-contract=off $(COMMON) --no-offload-compress -c $< -o $@
 
 $(BIN)/upload.o: src/upload.hip $(HEADERS) Makefile | $(BIN)
 	$(HIP) $(HIPFLAGS) $(COMMON) --no-offload-compress -c $< -o $@
@@ -38,3 +41,6 @@ $(BIN)/q5_six: tests/q5_six.cpp $(OBJECTS) $(HEADERS) Makefile | $(BIN)
 .PHONY: check-q5
 check-q5: $(BIN)/q5_six
 	$(BIN)/q5_six
+
+$(BIN)/vision_encoder: tests/vision_encoder.cpp $(BIN)/vision.o | $(BIN)
+	$(CXX) $(HOSTFLAGS) $< $(BIN)/vision.o -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
