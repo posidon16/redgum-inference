@@ -39,21 +39,7 @@ Prompt rates measure how quickly the worker reads input. Generation speed exclud
 
 A Python server handles the client APIs. A C++20 worker runs the model using CPU threads and HIP kernels on both GPUs. The worker stays loaded between requests.
 
-```mermaid
-flowchart TB
-    client["Coding assistant"] <-->|"Requests and streamed replies"| api["Python API server"]
-    api <-->|"Tokens"| worker["C++20 inference worker"]
-    worker <--> cache["Prefix cache<br/>Saved attention state"]
-    worker <--> model["DeepSeek V4.1 Flash<br/>40 transformer layers"]
-    worker <--> draft["DSpark<br/>Draft tokens"]
-    model <--> gpu["Two R9700 GPUs<br/>Attention and experts"]
-    model <--> cpu["EPYC and host RAM<br/>Experts and data transfers"]
-    cpu <-->|"Engram lookups"| ssd[("NVMe SSD<br/>366 GiB lookup table")]
-    classDef engine fill:#154638,stroke:#246750,color:#ffffff
-    classDef hardware fill:#e1f1eb,stroke:#478573,color:#113c32
-    class worker,model engine
-    class gpu,cpu,ssd hardware
-```
+[![Redgum architecture showing the API server, inference worker, prefix cache, DeepSeek, DSpark and how the GPUs, CPU and SSD share the work](docs/architecture.svg)](docs/architecture.svg)
 
 1. **Find what changed.** The [API adapter](server/adapter.py) formats the conversation and tools, then sends token IDs to the worker. The [prefix cache](src/prefix_cache.hpp) restores attention state for the matching part of the conversation. This is why a follow-up can start quickly even in a long chat.
 2. **Read the prompt.** The [prompt processor](src/prompt.hpp) handles new input in chunks of up to 16,384 tokens. Recent token sequences determine which rows of DeepSeek's Engram table are needed. [Background readers](src/engram_reads.hpp) fetch those rows from the SSD while other computation continues.
