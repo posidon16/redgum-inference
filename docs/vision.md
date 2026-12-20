@@ -21,9 +21,13 @@ The resulting safetensors file is 970,629,832 bytes, including its header. It ho
 
 ## Start on the reference machine
 
-Run from the repository root. Set `REDGUM_MODEL` to the prepared main checkpoint, `REDGUM_DRAFT` to the DSpark sidecar and `REDGUM_TOKENIZER` to the directory containing the pinned tokenizer and template. Use absolute paths. Make sure both GPUs are idle and the previous server has released its allocations. See the [hardware constraints](../README.md#reference-system).
+Run from the repository root. Replace the example paths with absolute paths to the prepared files. The tokenizer directory must contain `tokenizer.json` and `chat_template.jinja`. For image input, keep `REDGUM_VISION` set in the worker shell as shown above. For text only, leave it unset and install `requirements.txt`. Make sure both GPUs are idle and the previous server has released its allocations. See the [hardware constraints](../README.md#reference-system).
 
 ```bash
+export REDGUM_MODEL=/path/to/main.rad
+export REDGUM_DRAFT=/path/to/draft.rad
+export REDGUM_TOKENIZER=/path/to/tokenizer-directory
+mkdir -p build/cache
 python3 tests/check_package.py --formatter
 (
   source profiles/dual-r9700.sh
@@ -33,14 +37,20 @@ python3 tests/check_package.py --formatter
 )
 ```
 
-In another shell, set the same tokenizer directory and start the client adapter.
+Once the worker reports `HTTP ready`, open a second terminal in the repository root. Activate the same Python environment, set the same tokenizer directory and start the adapter.
 
 ```bash
+export REDGUM_TOKENIZER=/path/to/tokenizer-directory
 python3 -u server/adapter.py
+```
+
+From a third terminal, check the model record.
+
+```bash
 curl -fsS http://127.0.0.1:18082/v1/models
 ```
 
-Look for `multimodal: true` in the model record. Use port 18082 for chat, tools and image attachments. Port 18081 is the internal worker frontend. Both bind to loopback. They have no authentication. For clients on another machine use a protected tunnel or authenticated gateway. Keep the adapter Host header set to its numeric loopback address. Browser requests with an Origin header are rejected.
+The model record reports `"multimodal": true` when vision is enabled and `false` for a text-only worker. Use port 18082 for chat, tools and image attachments. Port 18081 is the internal worker frontend. Both bind to loopback. They have no authentication. For clients on another machine use a protected tunnel or authenticated gateway. Keep the adapter Host header set to its numeric loopback address. Browser requests with an Origin header are rejected.
 
 ## Sending images
 

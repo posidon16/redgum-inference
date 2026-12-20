@@ -1,0 +1,10 @@
+Redgum
+Copyright 2026 Redgum contributors
+
+Redgum is an independent inference engine for DeepSeek V4.1 Flash 1214.
+DeepSeek model weights, tokenizer files and chat templates are distributed
+separately by their respective providers.
+
+Redgum reads the RAD1 v2 checkpoint format used by Radiance. The reference
+checkpoint was prepared using a modified Radiance converter. This repository
+does not include that converter or the resulting checkpoint.
