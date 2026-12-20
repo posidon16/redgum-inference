@@ -82,6 +82,7 @@ template<int bits> __device__ __forceinline__ float dot(Quant w,const U* x,int r
     }
     return sum(acc);
 }
+#include "native_projection.inc"
 template<int bits,class T> __global__ void gemv(Quant m,const U* x,T* out){
     int row=blockIdx.x*4+(threadIdx.x>>5);
     if(row>=m.rows)return;
@@ -93,7 +94,9 @@ template<int bits,class T> __global__ void gemv(Quant m,const U* x,T* out){
 }
 template<class T> static void project(Quant w,const U* x,T* y,Stream s){
     auto grid=(w.rows+3)/4;
-    if(w.bits==5)gemv<5,T><<<grid,128,0,s>>>(w,x,y);
+    if(w.bits==mx8)gemv<mx8,T><<<grid,128,0,s>>>(w,x,y);
+    else if(w.bits==bf16_matrix)gemv<bf16_matrix,T><<<grid,128,0,s>>>(w,x,y);
+    else if(w.bits==5)gemv<5,T><<<grid,128,0,s>>>(w,x,y);
     else if(w.bits==6)gemv<6,T><<<grid,128,0,s>>>(w,x,y);
     else gemv<8,T><<<grid,128,0,s>>>(w,x,y);
 }
@@ -434,7 +437,8 @@ void shared_expert(State* a,const Layer& l,const float* table,Stream s,int opt){
     // Issue these kernels after publishing the activation to the host.
     if((opt&132)==132){
         int groups=l.gu.rows/4+50;
-        if(l.gu.bits==6)shared_mix<6><<<groups,128,0,s>>>(a,l.gu,l.ffn);
+        if(l.gu.bits==mx8)shared_mix<mx8><<<groups,128,0,s>>>(a,l.gu,l.ffn);
+        else if(l.gu.bits==6)shared_mix<6><<<groups,128,0,s>>>(a,l.gu,l.ffn);
         else if(l.gu.bits==8)shared_mix<8><<<groups,128,0,s>>>(a,l.gu,l.ffn);
         else shared_mix<5><<<groups,128,0,s>>>(a,l.gu,l.ffn);
         silu_mix<<<l.shared_width/256+1,256,0,s>>>(a,l.shared_width,table,l.ffn);

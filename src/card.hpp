@@ -210,6 +210,18 @@ struct Card: Arena {
             }
             return upload(tmp.data(),tmp.size());
         };
+        if(q.native){
+            auto codes=sub(q.q);
+            if(q.bfloat)return {width,rows,ds::bf16_matrix,codes,nullptr,nullptr,nullptr,nullptr};
+            require(!(row%32) && !(n%32) && (second<0 || !(second%32)),"unaligned scale tile");
+            std::vector<u8> scales(size_t(rows/32)*(width/32));
+            for(int i=0;i<rows;i+=32){
+                int src=i<n?row+i:second+i-n;
+                memcpy(scales.data()+size_t(i/32)*(width/32),
+                       q.sc.data()+size_t(src/32)*(q.width/32)+start/32,width/32);
+            }
+            return {width,rows,ds::mx8,codes,upload(scales.data(),scales.size()),nullptr,nullptr,nullptr};
+        }
         require(w.count==(q.q8?2u:q.q5?5u:3u),"plane count");
         return {width,rows,q.q8?8:q.q5?5:6,sub(q.q),sub(q.sc),sub(q.minimum),(const u16*)sub(q.f16),(const u16*)sub(q.bias)};
     }

@@ -1,5 +1,6 @@
 #pragma once
 #include "context_size.h"
+#include "native_dense.hpp"
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -59,10 +60,12 @@ class Model {
         return out;
     }
 public:
+    NativeDense original;
     enum class Role { Target, DSpark };
     bool is_draft()const{return draft;}
     explicit Model(const char* path,Role role=Role::Target):
         file{open(path,O_RDONLY|O_CLOEXEC)},draft(role==Role::DSpark){
+        if(!draft)if(auto path=std::getenv("REDGUM_DENSE"))original.open_path(path);
         struct stat st{};
         require(file.fd>=0 && !fstat(file.fd,&st) && S_ISREG(st.st_mode),"open model");
         extent=st.st_size;

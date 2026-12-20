@@ -49,7 +49,8 @@ static void fused_projection(const Layer& l,State* a,Stream s,int pos){
     int comp=l.compressor?128*ratio:0;
     AuxProjections aux{l.ring,pos,ratio,comp,l.compressor,l.iq,l.iweights,l.idx};
     int groups=4100+comp+(indexed?1032:0);
-    if(l.qb.bits==6)query_grid<6,indexed><<<groups,128,0,s>>>(a,l.qb,aux);
+    if(l.qb.bits==mx8)query_grid<mx8,indexed><<<groups,128,0,s>>>(a,l.qb,aux);
+    else if(l.qb.bits==6)query_grid<6,indexed><<<groups,128,0,s>>>(a,l.qb,aux);
     else if(l.qb.bits==5)query_grid<5,indexed><<<groups,128,0,s>>>(a,l.qb,aux);
     else query_grid<8,indexed><<<groups,128,0,s>>>(a,l.qb,aux);
 }

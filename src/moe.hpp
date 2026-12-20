@@ -60,11 +60,19 @@ struct Router {
 // Native signed Q6 stream, one signed scale per 16 coefficients
 // and a binary16 multiplier per 256. Keep the original bit count.
 struct Matrix {
-    bool q8,q5;
+    bool q8=false,q5=false,native=false,bfloat=false;
     int rows,width;
     std::vector<u8> q,sc,f16,minimum,bias;
     Matrix(const Model& m,const std::string& key){
         const auto& w=m.weight(key);
+        if(m.original.enabled()){
+            require(w.rank==2 && w.shape[0]>0 && w.shape[0]<=129280 && w.shape[1]>0 &&
+                    w.shape[1]<=32768 && w.shape[1]%256==0,"native projection geometry");
+            native=true;
+            rows=w.shape[0];width=w.shape[1];
+            bfloat=m.original.load(key,rows,width,q,sc);
+            return;
+        }
         q5=w.encoding==7 && w.count==5;
         q8=w.encoding==6 && w.count==2;
         require(((w.encoding==1 && w.count==3) || q8 || q5) && w.rank==2 && w.shape[0]>0 && w.shape[0]<=129280 &&
@@ -81,6 +89,18 @@ struct Matrix {
         else require(q.size()==n*3/4 && sc.size()==n/16 && f16.size()==n/128,"Q6 planes");
     }
     float value(size_t i)const{
+        if(native){
+            if(bfloat){
+                u16 bits;
+                memcpy(&bits,q.data()+2*i,2);
+                return expand(bits);
+            }
+            unsigned code=q[i];
+            int exponent=(code>>3)&15, fraction=code&7;
+            int scale=int(sc[(i/width/32)*(width/32)+(i%width)/32])-127;
+            float v=std::ldexp(float(fraction+(exponent?8:0)),scale+(exponent?exponent-10:-9));
+            return (code&128)?-v:v;
+        }
         if(q8){
             _Float16 d;
             memcpy(&d,f16.data()+2*(i/32),2);
@@ -109,7 +129,7 @@ struct Matrix {
         float lanes[32]={};
         for(int t=0;t<n;t+=256){
             for(int j=0;j<256;j++){
-                int lane=q8?((t+j)/32)%32:((t/256)%4)*8+(j/128)*4+((j/8)%4);
+                int lane=native?((t+j)/8)%32:q8?((t+j)/32)%32:((t/256)%4)*8+(j/128)*4+((j/8)%4);
                 float w=value(size_t(r)*width+from+t+j);
                 lanes[lane]+=expand(x[t+j])*w;
             }

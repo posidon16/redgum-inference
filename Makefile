@@ -47,3 +47,10 @@ $(BIN)/vision_encoder: tests/vision_encoder.cpp $(BIN)/vision.o | $(BIN)
 
 $(BIN)/check_models: tools/check_models.cpp src/model.hpp src/context_size.h Makefile | $(BIN)
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Isrc $< -o $@
+
+$(BIN)/native_dense: tests/native_dense.cpp $(OBJECTS) $(HEADERS) Makefile | $(BIN)
+	$(CXX) $(HOSTFLAGS) $< $(OBJECTS) -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
+
+.PHONY: check-native
+check-native: $(BIN)/native_dense
+	$(BIN)/native_dense

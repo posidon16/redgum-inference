@@ -8,9 +8,10 @@ template<int bits> __global__ void output_groups(OutputGroups g,State* a){
 }
 static void output_a(const Layer& l,State* a,Stream s,bool fused){
     int bits=l.oa[0].bits;
-    if(fused && (bits==5 || bits==6) && bits==l.oa[1].bits && bits==l.oa[2].bits && bits==l.oa[3].bits){
+    if(fused && (bits==5 || bits==6 || bits==mx8) && bits==l.oa[1].bits && bits==l.oa[2].bits && bits==l.oa[3].bits){
         OutputGroups g{{l.oa[0],l.oa[1],l.oa[2],l.oa[3]}};
-        if(bits==6)output_groups<6><<<dim3(256,4),128,0,s>>>(g,a);
+        if(bits==mx8)output_groups<mx8><<<dim3(256,4),128,0,s>>>(g,a);
+        else if(bits==6)output_groups<6><<<dim3(256,4),128,0,s>>>(g,a);
         else output_groups<5><<<dim3(256,4),128,0,s>>>(g,a);
     }else for(int i=0;i<4;i++)linear(l.oa[i],a->qb+i*4096,a->oa+i*1024,s);
 }
@@ -45,7 +46,8 @@ template<bool mixed=false> __global__ void dual_norm(State* a,const float* qscal
 #include "query_grid.inc"
 static void input_projection(const Layer& l,State* a,Stream s,bool fused,bool mixed,int pos,int extra){
     if(mixed){
-        if(l.qa.bits==6)mixed_inputs<6><<<498,128,0,s>>>(l.qa,l.kv,a,l.attn);
+        if(l.qa.bits==mx8)mixed_inputs<mx8><<<498,128,0,s>>>(l.qa,l.kv,a,l.attn);
+        else if(l.qa.bits==6)mixed_inputs<6><<<498,128,0,s>>>(l.qa,l.kv,a,l.attn);
         else mixed_inputs<5><<<498,128,0,s>>>(l.qa,l.kv,a,l.attn);
         dual_norm<true><<<3,256,0,s>>>(a,l.qr_norm,l.kv_norm,l.attn);
     }else if(fused && l.qa.bits==l.kv.bits && (l.qa.bits==5 || l.qa.bits==6)){

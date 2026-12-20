@@ -88,7 +88,8 @@ static void grouped(Quant w,const U* x,U* out,U* work,int n,int xs,int ys,Stream
     for(int first=0;first<w.rows;first+=step){
         int count=w.rows-first<step?w.rows-first:step;
         int elems=count*w.width,grid=(elems+2047)/2048;
-        if(w.bits==5)expand_dense<5><<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
+        if(w.bits==mx8)expand_mx8<<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
+        else if(w.bits==5)expand_dense<5><<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
         if(w.bits==6)expand_dense<6><<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
         if(w.bits==8)expand_dense<8><<<grid,256,0,s>>>(w,work,first*w.width,elems,pd);
         // The first 6144*n elements may contain the source. Both packed

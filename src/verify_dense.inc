@@ -33,7 +33,13 @@ template<int N,int bits> __global__ void reused(State* a,ds::OutputGroups matric
     input+=group*w.width*sizeof(U);
     output+=group*group_step*sizeof(U);
     float sums[N]={};
-    if constexpr(bits==8){
+    if constexpr(bits==ds::mx8 || bits==ds::bf16_matrix){
+        for(int col=lane*8;col<w.width;col+=256){
+            float coefs[8];
+            ds::native_coefficients<bits>(w,r,col,coefs);
+            accumulate<N>(sums,a,input,col,coefs);
+        }
+    }else if constexpr(bits==8){
         for(int t=lane*32;t<w.width;t+=1024){
             int off=r*w.width+t;
             float d=ds::half_value(w.base[off/32]);
@@ -108,8 +114,12 @@ template<int N> void project_many(State* a,const Quant* w,unsigned from,unsigned
            w[i].width!=w[0].width)throw std::runtime_error("block projection layout");
         g.w[i]=w[i];
     }
-    if(rows_fast<N>(a,g,count,from,to,logits,s))return;
     dim3 grid((w->rows+3)/4,count);
+    if(w->bits==ds::mx8)
+        return reused<N,ds::mx8><<<grid,128,0,s>>>(a,g,from,to,w->rows,logits);
+    if(w->bits==ds::bf16_matrix)
+        return reused<N,ds::bf16_matrix><<<grid,128,0,s>>>(a,g,from,to,w->rows,logits);
+    if(rows_fast<N>(a,g,count,from,to,logits,s))return;
     if constexpr(N>=2 && N<=4){
         if(selected_shapes && !logits){
             if(count==1 && w->width==1280 && w->rows==16384){
@@ -156,7 +166,7 @@ __global__ void links_and_inputs(State* a,Quant qa,Quant kv,ds::Link link){
     bool key=row>=1280;
     int i=key?row-1280:row;
     auto w=key?kv:qa;
-    float v=w.bits==6?ds::dot<6>(w,a->x,i):ds::dot<5>(w,a->x,i);
+    float v=w.bits==ds::mx8?ds::dot<ds::mx8>(w,a->x,i):w.bits==6?ds::dot<6>(w,a->x,i):ds::dot<5>(w,a->x,i);
     if(!(threadIdx.x&31))(key?a->key:a->qr)[i]=narrow(v);
 }
 __global__ void normalization(State* a,const float* qscale,const float* kscale,ds::Link link){
@@ -280,7 +290,7 @@ void gram_fetch(State* a,const State* peer,int n,int rank,Stream s){
 }
 
 void first(State* a,int n,const ds::Layer& l,Stream s,bool ready){
-    if(l.qa.bits!=l.kv.bits || (l.qa.bits!=6 && l.qa.bits!=5))throw std::runtime_error("attention input type");
+    if(l.qa.bits!=l.kv.bits || (l.qa.bits!=6 && l.qa.bits!=5 && l.qa.bits!=ds::mx8))throw std::runtime_error("attention input type");
     if(l.gate){
         bool fused=link_width(n) && l.ngram.bits==6 && l.ngram.striped &&
                     l.ngram.width==6144 && l.ngram.rows==25600;
@@ -291,7 +301,7 @@ void first(State* a,int n,const ds::Layer& l,Stream s,bool ready){
         }
     }
     prepare_head<<<n,256,0,s>>>(a,l.attn.norm);
-    if(link_width(n) && l.qa.width==5120 && l.kv.width==5120 && l.qa.rows==1280 &&
+    if(l.qa.bits!=ds::mx8 && link_width(n) && l.qa.width==5120 && l.kv.width==5120 && l.qa.rows==1280 &&
        l.kv.rows==512 && l.qa.striped==(l.qa.bits==6) && l.kv.striped==l.qa.striped){
         link_trial(a,n,0,l,4,s);
     }else links_and_inputs<<<dim3(498,n),128,0,s>>>(a,l.qa,l.kv,l.attn);
@@ -302,7 +312,7 @@ __global__ void linked_gate(State* a,Quant w,ds::Link link){
     a+=blockIdx.y;
     if(blockIdx.x<50){ds::link_waves(a,link);return;}
     int row=(blockIdx.x-50)*4+threadIdx.x/32;
-    float v=w.bits==6?ds::dot<6>(w,a->work.x,row):ds::dot<8>(w,a->work.x,row);
+    float v=w.bits==ds::mx8?ds::dot<ds::mx8>(w,a->work.x,row):w.bits==6?ds::dot<6>(w,a->work.x,row):ds::dot<8>(w,a->work.x,row);
     if(!(threadIdx.x&31))a->gated[row]=narrow(v);
 }
 __global__ void gate_values(State* a,int width,const float* table,ds::Link link){
@@ -315,8 +325,8 @@ __global__ void gate_values(State* a,int width,const float* table,ds::Link link)
     a->inner[i]=narrow(table[a->gated[i]]*fminf(10.f,fmaxf(-10.f,ds::widen(a->gated[i+width]))));
 }
 void shared(State* a,int n,const ds::Layer& l,const float* table,Stream s){
-    if(l.gu.bits!=6 && l.gu.bits!=8)throw std::runtime_error("shared gate type");
-    if(link_width(n) && l.gu.width==5120 && l.gu.rows==2*l.shared_width &&
+    if(l.gu.bits!=6 && l.gu.bits!=8 && l.gu.bits!=ds::mx8)throw std::runtime_error("shared gate type");
+    if(l.gu.bits!=ds::mx8 && link_width(n) && l.gu.width==5120 && l.gu.rows==2*l.shared_width &&
        l.gu.striped==(l.gu.bits==6) && (l.shared_width==1280 || l.shared_width==1024)){
         link_trial(a,n,1,l,4,s);
     }else linked_gate<<<dim3(50+l.gu.rows/4,n),128,0,s>>>(a,l.gu,l.ffn);

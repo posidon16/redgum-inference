@@ -45,7 +45,9 @@ template<int bits,bool head> __global__ void project(ds::State* a,ds::Quant w){
 }
 template<bool final> void rows(ds::State* a,ds::Quant w,int n,ds::Stream s){
     dim3 grid((w.rows+3)/4,n);
-    if(w.bits==6)project<6,final><<<grid,128,0,s>>>(a,w);
+    if(w.bits==ds::mx8)project<ds::mx8,final><<<grid,128,0,s>>>(a,w);
+    else if(w.bits==ds::bf16_matrix)project<ds::bf16_matrix,final><<<grid,128,0,s>>>(a,w);
+    else if(w.bits==6)project<6,final><<<grid,128,0,s>>>(a,w);
     else if(w.bits==5)project<5,final><<<grid,128,0,s>>>(a,w);
     else project<8,final><<<grid,128,0,s>>>(a,w);
 }
@@ -53,7 +55,8 @@ void outputs(ds::State* a,const ds::Layer& l,int n,ds::Stream s){
     int bits=l.oa[0].bits;
     for(int i=1;i<4;i++)if(l.oa[i].bits!=bits)throw std::runtime_error("output group types");
     ds::OutputGroups w{{l.oa[0],l.oa[1],l.oa[2],l.oa[3]}};
-    if(bits==6)groups<6><<<dim3(256,4,n),128,0,s>>>(a,w);
+    if(bits==ds::mx8)groups<ds::mx8><<<dim3(256,4,n),128,0,s>>>(a,w);
+    else if(bits==6)groups<6><<<dim3(256,4,n),128,0,s>>>(a,w);
     else if(bits==5)groups<5><<<dim3(256,4,n),128,0,s>>>(a,w);
     else throw std::runtime_error("unsupported group type");
     rows<false>(a,l.ob,n,s);
