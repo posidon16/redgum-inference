@@ -31,6 +31,7 @@ public:
     bool direct_rows=false;
     int wide_wait=-1;
     bool balance=false;
+    bool stagger_arm_after_attention=std::getenv("DS_STAGGER_ARM_AFTER_ATTN")!=nullptr;
     bool partial=std::getenv("DS_PARTIAL_DOWN")!=nullptr;
     long split_groups[2]{};
     long gram_early[2]{},gram_blocks=0;

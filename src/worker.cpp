@@ -294,7 +294,9 @@ int main(int argc,char** argv)try{
     }
     int wait_hint=std::getenv("DS_HINT_SPINS")?std::stoi(std::getenv("DS_HINT_SPINS")):8192;
     int down_kib=std::getenv("DS_DOWN_KIB")?std::stoi(std::getenv("DS_DOWN_KIB")):0;
-    for(auto& team:run.cpu)team->configure_hint(wait_hint,down_kib);
+    int decode_hint=wait_hint;
+    if(auto v=std::getenv("DS_DECODE_HINT_SPINS"))decode_hint=std::stoi(v);
+    for(auto& team:run.cpu)team->configure_hint(decode_hint,down_kib);
     if(auto v=std::getenv("DS_SPINS")){
         int n=std::stoi(v);
         require(n>=0 && n<=65536,"pause limit");
@@ -343,7 +345,7 @@ int main(int argc,char** argv)try{
         printf("host wake timer=%d cycles\n",cycles);
     }
 #endif
-    printf("host hints spins=%d down_kib=%d release_on_hit=%d\n",wait_hint,down_kib,int(run.disarm_on_hit));
+    printf("host hints spins=%d down_kib=%d release_on_hit=%d\n",decode_hint,down_kib,int(run.disarm_on_hit));
     bool direct=false;
     if(std::getenv("DS_DIRECT_MOVES")){
         require(!std::getenv("DS_ADAPTIVE"),"register once");

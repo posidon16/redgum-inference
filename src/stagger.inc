@@ -62,7 +62,13 @@ template<class Source> void stagger(int n,Source& source){
             if(pass){
                 run.watch.ranks[r].set("stagger_drain");
                 drain(r,prev);
-            }else run.cpu[r]->arm();
+            }else{
+                // The first group can pre-wake its CPU team once the
+                // local output projection finishes. The route completion
+                // event below still guards publication of the actual rows.
+                if(stagger_arm_after_attention)HIP_OK(hipEventSynchronize(d.announced[0]));
+                run.cpu[r]->arm();
+            }
             run.watch.ranks[r].set("route_sync");
             HIP_OK(hipEventSynchronize(d.completed));
         },false);
