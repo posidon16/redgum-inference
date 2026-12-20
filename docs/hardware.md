@@ -1,12 +1,12 @@
 # Will Redgum run on my machine?
 
-v0.1.0 targets one Linux workstation. The most important checks are **CPU numbering, available memory and which SSD holds the model**. Two cards with enough combined VRAM are only part of the requirement.
+Redgum v0.2.0 targets one Linux workstation. The most important checks are **CPU numbering, available memory and which SSD holds the model**. Two cards with enough combined VRAM are only part of the requirement.
 
 | Component | What we tested | What to check on another machine |
 |---|---|---|
 | GPUs | Two 32 GiB AMD Radeon AI PRO R9700s | Both must be visible to HIP as `gfx1201`. The build targets that architecture. Leave both cards idle. |
 | CPU | One AMD EPYC 7642, 48 cores, SMT on, 96 logical CPUs | The worker targets Zen 2 and pins work to specific CPU IDs. Check the layout below. |
-| Host memory | 256 GB installed | The service peaked at 235.41 GiB during the mixed runs. The worker checks memory and swap growth while loading. |
+| Host memory | 256 GB installed | The service peaked at 233.43 GiB during the mixed runs. The worker checks memory and swap growth while loading. |
 | Storage | 1 TB NVMe with a readable temperature sensor | Use a local filesystem with sparse files, memory mapping, hard links and direct I/O. Keep the repository and model there. |
 | OS | Ubuntu 24.04.5 LTS, x86-64 | The worker uses Linux affinity, memory policy, direct I/O and AMD device interfaces. |
 
@@ -42,11 +42,11 @@ scripts/install.sh --vision --converter
 scripts/serve.sh hardware
 ```
 
-The hardware check reads Linux device information without allocating GPU memory. It reports free memory even if another service is using the cards. After [conversion](conversion.md), `scripts/serve.sh check` also checks the model disk, tokenizer, template, optional vision digest and both RAD files with [the worker's metadata reader](../src/model.hpp). The separate `worker` command checks for at least 240 GiB available host memory and 31 GiB free per card before starting. These are launch checks for the reference profile. Allocation can still fail, especially under a cgroup limit.
+The hardware check reads Linux device information without allocating GPU memory. It reports free memory even if another service is using the cards. After [model preparation](../README.md#prepare-the-model), `scripts/serve.sh check` also checks the model disk, tokenizer, template, optional vision digest and the main checkpoint and DSpark draft with [the worker's metadata reader](../src/model.hpp). The separate `worker` command checks for at least 240 GiB available host memory and 31 GiB free per card before starting. These are launch checks for the reference profile. Allocation can still fail, especially under a cgroup limit.
 
 ## CPU and SSD placement
 
-The [profile](../profiles/dual-r9700.sh) runs 28 CPU workers. It interleaves memory across NUMA nodes 0 through 3 and uses more specific policies for the expert pools. On our machine the node CPU lists are
+The [native profile](../profiles/native-r9700.sh) runs 28 CPU workers. It interleaves memory across NUMA nodes 0 through 3 and uses more specific policies for the expert pools. On our machine the node CPU lists are
 
 | Node | First hardware threads | SMT siblings |
 |---|---|---|

@@ -24,17 +24,11 @@ The resulting safetensors file is 970,629,832 bytes, including its header. It ho
 Run from the repository root. Replace the example paths with absolute paths to the prepared files. The tokenizer directory must contain `tokenizer.json` and `chat_template.jinja`. For image input, keep `REDGUM_VISION` set in the worker shell as shown above. For text only, leave it unset and install `requirements.txt`. Make sure both GPUs are idle and the previous server has released its allocations. See the [hardware constraints](../README.md#reference-system).
 
 ```bash
-export REDGUM_MODEL=/path/to/main.rad
+export REDGUM_MODEL=/path/to/native/core.rgm
 export REDGUM_DRAFT=/path/to/draft.rad
 export REDGUM_TOKENIZER=/path/to/tokenizer-directory
-mkdir -p build/cache
-python3 tests/check_package.py --formatter
-(
-  source profiles/dual-r9700.sh
-  export TOKENIZERS_PARALLELISM=false
-  python3 -u server/serve.py "$REDGUM_MODEL" --folder "$REDGUM_TOKENIZER" \
-      --workers 28 --slots 2464 --port 18081
-)
+scripts/serve.sh check
+scripts/serve.sh worker
 ```
 
 Once the worker reports `HTTP ready`, open a second terminal in the repository root. Activate the same Python environment, set the same tokenizer directory and start the adapter.

@@ -1,10 +1,10 @@
 # Redgum
 
-Redgum is a local inference engine for [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). It keeps **all 15,360 routed experts in DeepSeek’s native MXFP4 format**. On our Linux workstation it generates **60 tokens/s**, reads code at **1,259 tokens/s** and supports a **256K context**.
+Redgum is a local inference engine for [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). **Redgum v0.2.0 preserves the model’s original weight precision.** On two AMD Radeon AI PRO R9700s and an EPYC 7642, it generates **60 tokens/s**, reads code at **1,270 tokens/s** and supports a **256K context**.
 
-DeepSeek ships the model in mixed precision. For the routed experts, Redgum preserves the original 4-bit weights and the scale shared by each block of 32 values. The [converter](docs/conversion.md#how-to-verify-the-conversion) checks both against the source files byte for byte. It also expands the Engram lookup table from **MXFP8 to BF16** and quantises selected dense projections to **Q5_K, Q6_K or Q8_0**.
+All 15,360 routed experts keep their **MXFP4** weights and scales. The dense projections, shared experts and Engram lookup table keep their **MXFP8** values and scales. The token embeddings and output head stay in **BF16**. Redgum [checks the weights against the original files](docs/native-precision.md#source-recovery-and-verification) and applies no additional weight quantisation.
 
-The main checkpoint takes up **642 GiB** on disk. Our two GPUs have **64 GiB of VRAM** between them. Redgum splits computation across the GPUs and CPU, keeps most experts in system RAM and reads the 366 GiB Engram table from NVMe as needed.
+The main checkpoint takes **473.63 GiB** on disk, down from 641.87 GiB in v0.1.0. The two GPUs share the work with the CPU. Redgum keeps frequently used experts in the GPUs’ **64 GiB of combined VRAM**, holds the remaining experts in system RAM and reads rows from the **195.32 GiB** Engram table on NVMe as needed.
 
 ### Reference system
 
@@ -15,27 +15,27 @@ The main checkpoint takes up **642 GiB** on disk. Our two GPUs have **64 GiB of 
 | Memory | 256 GB RAM DDR4 2400 ECC |
 | Storage | 1 TB NVMe SSD for the model, draft and runtime cache |
 
-This is the setup we tested for v0.1.0. CPU placement and SSD temperature monitoring depend on the machine's layout. Check the [hardware guide](docs/hardware.md) before downloading the model.
+This is the setup we tested for v0.2.0. CPU placement and SSD temperature monitoring depend on the machine's layout. Check the [hardware guide](docs/hardware.md) before downloading the model.
 
 ## Benchmarks
 
-We ran the text-only build on the system above, one request at a time. The generation test used 35 different prompts twice, with greedy decoding and prompt reuse disabled.
+We ran v0.2.0 with image support enabled on the system above, one request at a time. The generation test used 35 different prompts twice, with greedy decoding and prompt reuse disabled.
 
 | Workload | Result |
 |---|---:|
 | Generation across 70 replies, 25,914 timed tokens | **60.30 tokens/s** |
-| Processing 9,024 tokens of code, uncached | **1,259 tokens/s** |
-| Processing an 8,229-token tool prompt, uncached | **1,316 tokens/s** |
-| New chat with the system prompt and tools already cached | **182 ms** to first output |
+| Processing 9,024 tokens of code, uncached | **1,270 tokens/s** |
+| Processing an 8,229-token tool prompt, uncached | **1,318 tokens/s** |
+| New chat with the system prompt and tools already cached | **180 ms** to first output |
 | Follow-up in the active chat | **207 ms** to first output |
-| Average CPU use during the mixed workload | 15.19 logical cores |
-| Peak service memory | 234.97 GiB |
+| Average CPU use during the mixed workload | 15.33 logical cores |
+| Peak service memory during the mixed workload | 233.43 GiB |
 
-Prompt rates measure how quickly the worker reads input. Generation speed excludes the first token of each reply. Chat times are medians from the local HTTP request to the first visible text or complete tool call. For comparison, an uncached 9,014-token OpenCode request took **7.20 seconds** to show its first text.
+Prompt rates measure how quickly the worker reads input. Generation speed excludes the first token of each reply. Chat times are medians from the local HTTP request to the first visible text or complete tool call. When we varied the warm prompts, the medians were 215 ms for new chats and 250 ms for follow-ups.
 
-**At 256K context**, Redgum correctly retrieved an answer from 262,136 input tokens with eight positions reserved for output. The first read took 235 seconds. Repeating the same request took 193 ms. We haven't measured sustained generation speed at that length.
+**At 256K context**, Redgum correctly retrieved an answer from 262,136 input tokens with eight positions reserved for output. The first read took 235.67 seconds. Repeating the same request took 215 ms. We haven't measured sustained generation speed at that length.
 
-[Full benchmark results and methodology](docs/end-to-end.md) · [Additional tests with optional image input](docs/vision-results.md)
+[Benchmark results and methodology](docs/native-precision.md#native-precision-benchmarks) · [Long context, image input and client tests](docs/native-precision.md#context-and-client-validation)
 
 ## How it works
 
@@ -45,7 +45,7 @@ A Python server handles the client APIs. A C++20 worker runs the model using CPU
 
 1. **Find what changed.** The [API adapter](server/adapter.py) formats the conversation and tools, then sends token IDs to the worker. The [prefix cache](src/prefix_cache.hpp) restores attention state for the matching part of the conversation. This is why a follow-up can start quickly even in a long chat.
 2. **Read the prompt.** The [prompt processor](src/prompt.hpp) handles new input in chunks of up to 16,384 tokens. Recent token sequences determine which rows of DeepSeek's Engram table are needed. [Background readers](src/engram_reads.hpp) fetch those rows from the SSD while other computation continues.
-3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,464 routed experts live on the GPUs and 12,896 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation.
+3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,384 routed experts live on the GPUs and 12,976 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation.
 4. **Generate the reply.** During greedy decoding, [DSpark](src/draft_policy.hpp) can propose up to five tokens ahead. The [main model](src/block_trial.hpp) checks them together and keeps the matching sequence. With a nonzero temperature, the main model samples directly. The server streams text and tool calls back to the client.
 
 Several clients can connect, but the worker generates **one reply at a time**. The adapter accepts up to four simultaneous POST requests. Further requests receive HTTP 429 until a slot opens. See [concurrency](docs/hardware.md#concurrency).
@@ -62,11 +62,11 @@ scripts/install.sh --converter
 scripts/serve.sh hardware
 ```
 
-The installer builds the worker and CPU converter and creates a Python environment under `build/`. For [optional screenshot input](docs/vision.md), add `--vision` to the install command. If you already have [matching RAD1 v2 files](docs/conversion.md#what-you-get), omit `--converter` and skip to the server instructions.
+The installer builds the worker and CPU converter and creates a Python environment under `build/`. For [optional screenshot input](docs/vision.md), add `--vision` to the install command. If you already have the three native files, DSpark draft and tokenizer, omit `--converter` and skip to the server instructions.
 
 ### Prepare the model
 
-Allow about **745 GiB free** for an online conversion. Start with a small test that checks the model layout and converts two tensors.
+The current build process starts from a [v0.1.0 RAD checkpoint](docs/conversion.md#what-you-get). If you already have one, go straight to the [native migration guide](docs/native-precision.md#reproducing-the-migration). Otherwise allow about **745 GiB free** for the first stage. Start with a small test that checks the model layout and converts two tensors.
 
 ```bash
 source build/venv/bin/activate
@@ -80,14 +80,15 @@ After the test passes, the following command downloads about **475 GiB** and bui
 python -u tools/conversion/convert.py all --tools build/conversion --output "$REDGUM_DIR"
 ```
 
-**Developer preview limitation.** We verified the full draft conversion and checked all five main-model batch layouts against the deployed checkpoint. A fresh end-to-end conversion of the main file with these scripts is still outstanding. The [conversion guide](docs/conversion.md) covers existing downloads, disk use and recovery.
+**To finish the v0.2.0 build**, follow the [native migration guide](docs/native-precision.md#reproducing-the-migration) to create `core.rgm`, `dense.rgd` and `engram.rge` in `$REDGUM_DIR/native`. Keeping both checkpoints requires another 474 GiB plus working space. The single-drive option permanently consumes the original checkpoint. We verified migration from an existing RAD and the full draft conversion. A [fresh main RAD conversion](docs/conversion.md) still needs an end-to-end test.
 
 ### Start the server
 
-With both GPUs idle, run the checks and start the worker in one terminal.
+With both GPUs idle, run the checks and start the worker in one terminal. The launcher detects the native profile from `core.rgm`. For a complete v0.1.0 checkpoint, leave `REDGUM_MODEL` unset to load `main.rad`.
 
 ```bash
 export REDGUM_DIR="$PWD/build/model"
+export REDGUM_MODEL="$REDGUM_DIR/native/core.rgm"
 scripts/serve.sh check
 scripts/serve.sh worker
 ```

@@ -76,6 +76,6 @@
   <g class="node hardware">
     <rect x="560" y="478" width="216" height="96" rx="12"/>
     <text x="668" y="519">NVMe SSD</text>
-    <text class="detail" x="668" y="547">366 GiB Engram table</text>
+    <text class="detail" x="668" y="547">195 GiB Engram table</text>
   </g>
 </svg>

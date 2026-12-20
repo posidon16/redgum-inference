@@ -1,6 +1,6 @@
 # Redgum native precision for DeepSeek V4.1 Flash 1214
 
-This is a local development record for the two R9700s. The reference release is
+This guide covers the v0.2.0 migration and benchmarks on two R9700s. We compare against
 [v0.1 at d61255f](https://github.com/posidon16/redgum-inference/tree/d61255f).
 Its [conversion instructions](conversion.md), original recipes and
 [vision measurements](vision-results.md) are preserved.
@@ -152,6 +152,44 @@ Set `DRAFT_INPUTS` to the original draft shards. `SENSOR` is the model
 drive's temperature file in millidegrees Celsius. Put `WORK` and `OUT`
 on the model SSD. Use empty, separate directories for the first run.
 
+If you used the [README build commands](../README.md#prepare-the-model),
+keep the virtual environment active and `REDGUM_DIR` set. The batch converter
+removes temporary mappings and finished downloads. The following commands
+regenerate the mappings and fetch the three draft shards for the audit
+(7.39 GiB if absent). Main weight recovery later downloads another 15.66 GiB.
+Set `SENSOR` to the temperature file for your model drive before proceeding.
+
+```bash
+set -euo pipefail
+export OLD="$REDGUM_DIR/main.rad" DRAFT="$REDGUM_DIR/draft.rad"
+export HEADERS="$REDGUM_DIR/metadata" DRAFT_INPUTS="$REDGUM_DIR/downloads"
+export WORK="$REDGUM_DIR/migration" OUT="$REDGUM_DIR/native"
+export RECIPES="$WORK/recipes"
+test -f "$OLD" && test -f "$DRAFT" || exit 1
+mkdir -p "$RECIPES"
+PYTHONPATH=tools/conversion python3 - <<'PY'
+import json, os, shutil
+from pathlib import Path
+from inputs import Inputs, shard
+from planner import DRAFT, Planner
+
+inputs = Inputs(Path(os.environ["REDGUM_DIR"]).resolve())
+plan = Planner(Path("build/conversion").resolve(), inputs)
+plan.prepare()
+recipes = Path(os.environ["RECIPES"])
+for name, rows in [("sources", plan.rows), ("dspark", plan.draft)]:
+    with (recipes / (name + ".jsonl")).open("w") as stream:
+        for row in rows.values():
+            print(json.dumps(row), file=stream)
+shutil.copyfile(inputs.meta / "engram.safetensors", recipes / "engram.safetensors")
+for number in DRAFT:
+    inputs.materialize(shard(number))
+PY
+```
+
+Run the following checks from the repository root with the complete RAD
+still in place. The final command prints a storage estimate.
+
 ```bash
 set -euo pipefail
 T=tools/conversion
@@ -215,7 +253,7 @@ files and verifies their indices, retained tensors, all experts, dense
 matrices, Engram codes, scales and page padding. For trusted provenance,
 preserve separate copies of the verified manifests.
 
-## Running the native candidate
+## Running the native model
 
 Build the worker and Python environment using the [installation
 instructions](../README.md). Use the same pinned tokenizer, DSpark file
@@ -383,7 +421,9 @@ Short cached prompts retain their own worker team. This setting measured
 small. A full mixed pass with these settings measured 60.27 tokens/s on
 15.35 cores with all 35 answers unchanged.
 
-## Native candidate results on 20 December 2026
+## Native precision benchmarks
+
+We measured v0.2.0 on 20 December 2026.
 
 We rebuilt the worker without the private parameter controls and restarted
 it on both R9700s. The public source profile selects 2,384 hot GPU slots
@@ -399,6 +439,7 @@ DSpark were active. The following two passes ran on the same worker.
 | Worker reads during mixed suite, GiB | 11.52 | 8.36 | 19.88 total | 21.26 total |
 | Worker reads during prompt tests, GiB | 4.07 | <0.01 | 4.07 total | 5.97 total |
 
+Peak service memory during the mixed runs was 233.43 GiB.
 The two passes timed 25,914 output tokens in total. Throughput divides
 their count by summed generation time. Each prompt column pools five runs
 per pass with no prefix reuse. The first request after loading reached
@@ -463,7 +504,7 @@ Both gave 12 for the slice whose correct sum is 9. Both calculated 482
 but ignored the digits-only instruction. The compatibility worker finished
 its explanation and the native response reached the 256-token cap.
 
-The native candidate met the throughput targets while restoring original
+The native profile met the throughput targets while restoring original
 precision. The small difference between 60.30 on two native passes and
 60.63 on one compatibility pass does not establish a speed advantage for
 either. These few coding examples also cannot establish a general quality
