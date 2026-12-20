@@ -1,8 +1,10 @@
 # Redgum
 
-Redgum is a local inference engine for [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). We built it to run a coding assistant on a single Linux workstation. On our machine it generates **60 tokens/s**, reads code at **1,259 tokens/s** and supports a **256K context**.
+Redgum is a local inference engine for [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). It keeps **all 15,360 routed experts in DeepSeek’s native MXFP4 format**. On our Linux workstation it generates **60 tokens/s**, reads code at **1,259 tokens/s** and supports a **256K context**.
 
-The main checkpoint takes up **642 GiB** on disk. Our two GPUs have **64 GiB of VRAM** between them. Redgum makes that work by splitting computation across the GPUs and CPU, keeping most of the model’s specialised networks (called experts) in system RAM and reading a 366 GiB lookup table from NVMe as needed.
+DeepSeek ships the model in mixed precision. For the routed experts, Redgum preserves the original 4-bit weights and the scale shared by each block of 32 values. The [converter](docs/conversion.md#how-to-verify-the-conversion) checks both against the source files byte for byte. It also expands the Engram lookup table from **MXFP8 to BF16** and quantises selected dense projections to **Q5_K, Q6_K or Q8_0**.
+
+The main checkpoint takes up **642 GiB** on disk. Our two GPUs have **64 GiB of VRAM** between them. Redgum splits computation across the GPUs and CPU, keeps most experts in system RAM and reads the 366 GiB Engram table from NVMe as needed.
 
 ### Reference system
 
@@ -43,7 +45,7 @@ A Python server handles the client APIs. A C++20 worker runs the model using CPU
 
 1. **Find what changed.** The [API adapter](server/adapter.py) formats the conversation and tools, then sends token IDs to the worker. The [prefix cache](src/prefix_cache.hpp) restores attention state for the matching part of the conversation. This is why a follow-up can start quickly even in a long chat.
 2. **Read the prompt.** The [prompt processor](src/prompt.hpp) handles new input in chunks of up to 16,384 tokens. Recent token sequences determine which rows of DeepSeek's Engram table are needed. [Background readers](src/engram_reads.hpp) fetch those rows from the SSD while other computation continues.
-3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,464 routed experts live on the GPUs and 12,896 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation. Routed weights retain their original MXFP4 values and scales. Engram uses BF16 and dense projections use a mix of Q5, Q6 and Q8.
+3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,464 routed experts live on the GPUs and 12,896 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation.
 4. **Generate the reply.** During greedy decoding, [DSpark](src/draft_policy.hpp) can propose up to five tokens ahead. The [main model](src/block_trial.hpp) checks them together and keeps the matching sequence. With a nonzero temperature, the main model samples directly. The server streams text and tool calls back to the client.
 
 Several clients can connect, but the worker generates **one reply at a time**. The adapter accepts up to four simultaneous POST requests. Further requests receive HTTP 429 until a slot opens. See [concurrency](docs/hardware.md#concurrency).
