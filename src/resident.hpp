@@ -13,6 +13,20 @@ constexpr size_t GiB=1ull<<30;
 struct Guard {
     std::string sensor;
     unsigned long long swap;
+    // SwapFree is global. A different workload growing its swap cannot
+    // indicate worker paging when cgroup v2 explicitly forbids it here.
+    static bool no_service_swap(){
+        std::ifstream group("/proc/self/cgroup");
+        std::string line;
+        while(std::getline(group,line)){
+            if(!line.starts_with("0::/") || line.find("..")!=std::string::npos)continue;
+            const auto dir="/sys/fs/cgroup"+line.substr(3);
+            std::ifstream limit(dir+"/memory.swap.max"),used(dir+"/memory.swap.current");
+            std::string a,b;
+            return (limit>>a) && (used>>b) && a=="0" && b=="0";
+        }
+        return false;
+    }
     static u64 kb(const char* which){
         std::ifstream file("/proc/meminfo");
         std::string key,line;
@@ -36,7 +50,8 @@ struct Guard {
     void check(size_t remain=0)const{
         require(access("build/stop",F_OK)!=0,"stop file");
         require(kb("MemAvailable:")*1024>12*GiB+remain,"host memory margin");
-        require(kb("SwapFree:")+131072>=swap,"swap growth");
+        if(kb("SwapFree:")+131072<swap)
+            require(no_service_swap(),"swap growth");
     }
     void throttle()const{
         int sample=temp();
