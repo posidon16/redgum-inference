@@ -99,3 +99,34 @@ this limited sample. With 24 readers the tightly packed layouts had higher
 peak throughput in this trial. Page cache pressure and concurrent compilation
 varied between trials. Full-model traffic and end-to-end throughput are the
 decision criteria. A cold lookup can still require a whole 4 KiB SSD read.
+
+## Source recovery and verification
+
+The local input was a single v0.1 RAD file. The [recovery tool](../tools/conversion/recover.py)
+downloaded 84 ranges totaling 15.659 GiB from the pinned Hugging Face revision.
+For the routed experts, [reassembly](../tools/conversion/reassemble.py) reads
+the existing MXFP4 planes in upstream tensor order. For Engram, it combines
+the original E8M0 scales with the BF16 plane and recovers each E4M3 code.
+A changed sign bit on zero would fail the full digest check.
+
+* All 44 reconstructed main shards, numbers 2 through 43 plus 47 and 48,
+  matched the pinned SHA-256 values. The Engram shards took 597 and 565
+  seconds respectively. These checks ran while the control service was up.
+* We built and read back all 564 dense matrices, then checked the resulting
+  file against its index and per-matrix digests. Scale bytes span 108 to 121.
+* The [plain tensor audit](../tools/conversion/audit.py) reproduced all 562
+  retained main tensors and all 86 plain DSpark tensors from their sources.
+  This covers eight indexer projections and 43 draft projections stored as
+  exact BF16 expansions. The audit verifies the three original draft shard
+  digests. The [vision package](vision.md) is separate.
+* On each R9700 the [synthetic checks](../tests/native_dense.cpp) compared
+  native expansion and one through six verification rows to CPU references.
+  Fused attention inputs, shared gates and both halves of the complete
+  Engram projection matched separate GPU projections bit for bit.
+* A scratch conversion exercised interrupted writes, rejection of corrupted
+  output, restart and release of verified pages. A temporary transition
+  reader also passed 720,000 concurrent random comparisons followed by
+  122,880 sequential comparisons while the scratch source was retired.
+
+Full-shard hashes establish source identity. They do not measure model
+quality, inference performance or the correctness of all runtime operations.
