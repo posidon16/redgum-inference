@@ -10,6 +10,8 @@
 #include <vector>
 
 namespace verify {
+void gram_half(ds::State*,int,ds::Quant,int,ds::Stream);
+void link_trial(ds::State*,int,int,const ds::Layer&,int,ds::Stream);
 void parallel_linear(ds::State*,int,const ds::Quant*,unsigned,unsigned,ds::Stream,int,bool);
 }
 namespace {
@@ -104,6 +106,46 @@ void run(int width,int format,std::mt19937& rng){
             throw std::runtime_error("native multi-row comparison");
     }
 }
+
+void grouped(std::mt19937& rng){
+    Buffers gpu;
+    ds::Layer layer{};
+    auto matrix=[&](int rows,int width){
+        std::vector<B> data(size_t(rows)*width),scales(data.size()/1024);
+        for(auto& x:data)x=B((rng()%127)|((rng()&1)<<7));
+        for(auto& x:scales)x=B(111+rng()%12);
+        return ds::Quant{width,rows,ds::mx8,gpu.copy(data),gpu.copy(scales),nullptr,nullptr,nullptr};
+    };
+    layer.qa=matrix(1280,5120);
+    layer.kv=matrix(512,5120);
+    layer.gu=matrix(2560,5120);
+    layer.ngram=matrix(25600,6144);
+    layer.shared_width=1280;
+    layer.attn.fn=layer.ffn.fn=gpu.copy(std::vector<float>(24*20480,0.5f));
+    std::vector<State> host(4),expected(4),actual(4);
+    for(auto& t:host){
+        auto fill=[&](auto& v){for(auto& x:v)x=bf(float(int(rng()%8193)-4096)/4096);};
+        fill(t.ngram);fill(t.x);fill(t.work.x);
+        for(auto& stream:t.h)fill(stream);
+    }
+    auto a=gpu.copy(host);
+    auto b=gpu.copy(host);
+    for(int n:{2,3,4}){
+        for(int part=0;part<2;part++){
+            verify::link_trial(a,n,part,layer,0,nullptr);
+            verify::link_trial(b,n,part,layer,4,nullptr);
+        }
+        for(int i=0;i<n;i++)ds::linear(layer.ngram,a[i].ngram,a[i].kvtable,nullptr);
+        for(int rank=0;rank<2;rank++)verify::gram_half(b,n,layer.ngram,rank,nullptr);
+        check(hipGetLastError());
+        const size_t size=sizeof(State)*host.size();
+        check(hipMemcpy(expected.data(),a,size,hipMemcpyDeviceToHost));
+        check(hipMemcpy(actual.data(),b,size,hipMemcpyDeviceToHost));
+        if(memcmp(expected.data(),actual.data(),size))
+            throw std::runtime_error("native fused links or split Engram projection");
+    }
+    puts("PASS MXFP8 links, gates and both halves of the 25600 x 6144 Engram projection");
+}
 }
 int main()try{
     size_t free=0,total=0;
@@ -112,6 +154,7 @@ int main()try{
     std::mt19937 rng(1214);
     for(int k:{1024,1280,4096,5120,6144})run(k,ds::mx8,rng);
     run(5120,ds::bf16_matrix,rng);
+    grouped(rng);
     puts("PASS native MXFP8 prefill, grouped outputs, BF16 head and 1–6 row decode");
     return 0;
 }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}

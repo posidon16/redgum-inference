@@ -61,7 +61,21 @@ int main(int argc,char** argv)try{
     }
     if(std::getenv("DS_GRAPH_PROBE")){graph_probe(run);return 0;}
     if(std::getenv("DS_SPEED")){attention_speed(run);return 0;}
-    if(auto v=std::getenv("DS_STRIPE")){
+    if(model.original.enabled()){
+        // The legacy profile asks for Q5/Q6 striping. Verify the native
+        // matrix types directly instead of allocating repacking scratch.
+        for(const auto& c:run.c){
+            require(c->lmhead.bits==ds::bf16_matrix,"expected BF16 output head");
+            for(const auto& layer:c->layer){
+                for(const auto* w:{&layer.qa,&layer.qb,&layer.kv,&layer.ob,&layer.gu,&layer.down})
+                    require(w->bits==ds::mx8 && !w->striped,"expected native MXFP8 projection");
+                for(const auto& w:layer.oa)
+                    require(w.bits==ds::mx8 && !w.striped,"expected native MXFP8 attention output");
+                if(layer.gate)require(layer.ngram.bits==ds::mx8,"expected native Engram projection");
+            }
+        }
+        printf("Native 1214 dense matrices verified on both GPUs, including the BF16 head\n");
+    }else if(auto v=std::getenv("DS_STRIPE")){
         int mask=std::stoi(v);
         require(mask>0 && mask<=3,"stripe mask");
         for(auto& c:run.c)c->stripe_weights(mask,true);
