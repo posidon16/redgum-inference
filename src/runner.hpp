@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "reference.hpp"
 #include "engram_reads.hpp"
 #include "top.hpp"
@@ -30,7 +31,23 @@ struct Runner {
     const Model& model;
     Engram eng;
     std::unique_ptr<EngramReads> reader;
-    Matrix embed;
+    struct Vocabulary {
+        const u16* tokens=nullptr;
+        std::optional<Matrix> legacy;
+        explicit Vocabulary(const Model& m){
+            if(m.original.enabled())tokens=m.original.embedding();
+            else{
+                legacy.emplace(m,"token_embd.weight");
+                require(legacy->width==hidden && legacy->rows==129280,"embedding geometry");
+            }
+        }
+        void copy(int id,u16* dst)const{
+            if(unsigned(id)>=129280)throw std::out_of_range("token ID");
+            const auto base=id*size_t(hidden);
+            if(tokens)memcpy(dst,tokens+base,hidden*sizeof(u16));
+            else for(int i=0;i<hidden;i++)dst[i]=bf(legacy->value(base+i));
+        }
+    } embed;
     std::unique_ptr<Card> c[2];
     std::unique_ptr<Team> cpu[2];
     std::vector<int> tokens;
@@ -57,8 +74,7 @@ struct Runner {
     double times[6]{};
     int hist[7]{};
     StageTiming* timing=nullptr;
-    Runner(const Model& m):model(m),eng(m),embed(m,"token_embd.weight"){
-        require(embed.width==hidden && embed.rows==129280,"embedding geometry");
+    Runner(const Model& m):model(m),eng(m),embed(m){
         for(int r=0;r<2;r++)c[r]=std::make_unique<Card>(model,r);
         for(int l=0;l<layers;l++)for(auto& rank:c)rank->load(l);
     }
@@ -113,7 +129,7 @@ struct Runner {
             eng.read(eng.address(i?14:1,tokens),rows[i]);
         });
         Vector x;
-        for(int i=0;i<hidden;i++)x[i]=bf(embed.value(token*size_t(hidden)+i));
+        embed.copy(token,x.data());
         for(auto& rank:c)rank->start(x);
         tick(5);
         bool distributed=false;

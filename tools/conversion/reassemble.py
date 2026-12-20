@@ -30,11 +30,12 @@ def read(fd, n, offset):
 
 
 class Layout:
-    def __init__(self, fp):
+    def __init__(self, fp, draft=False):
         self.fd = fp.fileno()
         h = struct.unpack('<30Q', read(self.fd, 240, 0))
         check(h[0] == 0x0000000231444152 and h[1] == os.fstat(self.fd).st_size
-              and h[12] == 31847 and h[14] == 63981 and h[8] < (32 << 20), 'Unexpected 1214 RAD')
+              and h[12] == (854 if draft else 31847) and h[14] == (1622 if draft else 63981)
+              and h[8] < (32 << 20), 'Unexpected 1214 RAD')
         self.header = h
         self.names = read(self.fd, h[8], h[7])
         self.records = {}
@@ -43,6 +44,8 @@ class Layout:
             name = self.names[w[0]:self.names.index(b'\0', w[0])].decode()
             self.records[name] = w
         check(len(self.records) == h[12], 'Duplicate names')
+        if draft:
+            return
         self.table, size = self.parts(TABLE)[0]
         check(size == 768022850*512 and not self.table%4096, 'Unexpected table extent')
 

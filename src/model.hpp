@@ -11,6 +11,7 @@
 #include <vector>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <unistd.h>
 
 namespace flash {
@@ -31,7 +32,8 @@ static_assert(std::endian::native==std::endian::little && sizeof(Weight)==136);
 struct Data {std::vector<u8> codes,scales;};
 struct ExpertData {Data gu,down;};
 
-// Only the version 2, little-endian DeepSeek 1214 checkpoint is targeted.
+// Little-endian DeepSeek 1214 checkpoints. RGM keeps the RAD v2 record
+// layout and explicitly references the original dense and Engram sidecars.
 // Offset reads keep the SSD-resident Engram outside the RAM allocation.
 class Model {
     struct File {int fd;~File(){if(fd>=0)close(fd);}} file;
@@ -61,17 +63,25 @@ class Model {
     }
 public:
     NativeDense original;
+    std::filesystem::path engram_path;
+    bool compact()const{return !engram_path.empty();}
     enum class Role { Target, DSpark };
     bool is_draft()const{return draft;}
     explicit Model(const char* path,Role role=Role::Target):
         file{open(path,O_RDONLY|O_CLOEXEC)},draft(role==Role::DSpark){
-        if(!draft)if(auto path=std::getenv("REDGUM_DENSE"))original.open_path(path);
         struct stat st{};
         require(file.fd>=0 && !fstat(file.fd,&st) && S_ISREG(st.st_mode),"open model");
         extent=st.st_size;
         const auto h=read<u64>(0,30);
-        require(h[0]==0x0000000231444152ULL && h[1]==extent,"RAD1 v2 file size or magic");
-        require(h[8]<32u<<20 && h[10]<4096 && h[12]==(draft?854:31847) && h[14]==(draft?1622:63981) && h[16]==(draft?3:8),"1214 header counts");
+        if(!draft && !memcmp(h.data(),"RGM1214",8)){
+            auto folder=std::filesystem::path(path).parent_path();
+            engram_path=folder/"engram.rge";
+            original.open_path((folder/"dense.rgd").c_str());
+        }else if(!draft){
+            if(auto overlay=std::getenv("REDGUM_DENSE"))original.open_path(overlay);
+        }
+        require((compact() || h[0]==0x0000000231444152ULL) && h[1]==extent,"checkpoint size or magic");
+        require(h[8]<32u<<20 && h[10]<4096 && h[12]==(draft?854:31847) && h[14]==(draft?1622:compact()?62002:63981) && h[16]==(draft?3:8),"1214 header counts");
         strings=read<char>(h[7],h[8]);
         require(str(h[2])=="deepseek41","architecture");
         struct KV {u64 key;u32 kind,pad;u64 value;};
@@ -100,9 +110,19 @@ public:
         weights=read<Weight>(h[11],h[12]);
         planes=read<Plane>(h[13],h[14]);
         require(h[21]<=extent && h[22]<=extent-h[21],"model blob range");
+        unsigned external=0;
         for(size_t i=0;i<weights.size();++i){
             const auto& w=weights[i];
             require(names.emplace(str(w.name),i).second,"duplicate weight");
+            if(compact() && !w.count){
+                auto key=str(w.name);
+                require(w.rank==2 && !w.first && !w.off && !w.size,"external weight range");
+                if(key=="per_layer_token_embd.weight"){
+                    require(w.encoding==9 && w.shape[0]==768022850 && w.shape[1]==256,"external Engram geometry");
+                }else require(w.encoding==8 && original.matches(key,w.shape[0],w.shape[1]),"external dense "+key);
+                external++;
+                continue;
+            }
             require(w.rank<=6 && w.count && w.first<planes.size() && w.count<=planes.size()-w.first &&
                     w.encoding<h[16] && w.off>=h[21] && w.off<=h[21]+h[22] && w.size<=h[21]+h[22]-w.off,"bad weight record");
             u64 prev=w.off;
@@ -112,6 +132,7 @@ public:
                 prev=p.off+p.bytes;
             }
         }
+        require(!compact() || external==565,"external matrix count");
         for(int l=draft?40:0;l<(draft?43:layers);l++)for(int e=0;e<(draft?128:experts);e++)for(int s=0;s<2;s++){
             auto& w=expert(l,e,s);
             auto elems=u64(hidden)*mid*(s?2:4);

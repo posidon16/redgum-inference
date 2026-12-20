@@ -57,7 +57,7 @@ class Engine {
             margins=c.pinned<float>(width);
             result=c.pinned<int>(width);
             embeds=c.pinned<Vector>(2);
-            for(int k=0;k<hidden;k++)embeds[1][k]=bf(run.embed.value(noise*size_t(hidden)+k));
+            run.embed.copy(noise,embeds[1].data());
         }
         for(int i=0;i<stages;i++){
             auto& l=d.l[i];
@@ -138,7 +138,7 @@ public:
     std::array<int,width> propose(int anchor){
         int pos=run.tokens.size();
         require(anchor>=0 && anchor<vocab && pos>0 && pos+width<=flash256::capacity,"draft boundary");
-        for(int k=0;k<hidden;k++)embeds[0][k]=bf(run.embed.value(anchor*size_t(hidden)+k));
+        run.embed.copy(anchor,embeds[0].data());
         run.both([&](int r){
             auto& c=*run.c[r];c.select();
             if(grouped&2){

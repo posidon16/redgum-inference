@@ -1,5 +1,6 @@
 #pragma once
 #include "moe.hpp"
+#include "engram_storage.hpp"
 #include <span>
 
 namespace flash {
@@ -18,14 +19,19 @@ public:
 private:
     const Model& model;
     const Weight& table;
+    EngramStorage storage;
     std::vector<int> map;
     struct Spec {std::vector<int64_t> multiplier,size,offset;};
     Spec spec[2];
 public:
     Engram(const Model& m):model(m),table(m.weight("per_layer_token_embd.weight")),
         map(plain<int>(m,"deepseek41.engram.token_map",0,129280)){
-        require(table.encoding==3 && table.count==1 && table.rank==2 && table.shape[0]==768022850 &&
-                table.shape[1]==width && table.size==768022850ULL*width*2,"Engram table");
+        if(m.compact())storage.open_path(m.engram_path.c_str());
+        else{
+            if(auto file=std::getenv("REDGUM_ENGRAM"))storage.open_path(file);
+            require(table.encoding==3 && table.count==1 && table.rank==2 && table.shape[0]==768022850 &&
+                    table.shape[1]==width && table.size==768022850ULL*width*2,"Engram table");
+        }
         int64_t base=0;
         for(int i=0;i<2;++i){
             auto prefix=std::string(i?"blk.14.":"blk.1.")+"engram_";
@@ -61,7 +67,8 @@ public:
     }
     void read_head(int id,u16* dst)const{
         if(id<0 || id>=table.shape[0])throw std::out_of_range("Engram row");
-        model.slice(table,0,u64(id)*width*2,dst,width*2);
+        if(storage.enabled())storage.read_row(id,dst);
+        else model.slice(table,0,u64(id)*width*2,dst,width*2);
     }
     void read(const Rows& ids,Embedding& result)const{
         for(int i=0;i<heads;i++)read_head(ids[i],result.data()+i*width);

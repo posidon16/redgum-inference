@@ -61,7 +61,7 @@ public:
         run.reader->begin(std::span(run.tokens).first(start+split),split);
         for(int t=0;t<n;t++){
             auto* x=side[0].input+t*hidden;
-            for(int i=0;i<hidden;i++)x[i]=bf(run.embed.value(rows[t]*size_t(hidden)+i));
+            run.embed.copy(rows[t],x);
             std::copy_n(x,hidden,side[1].input+t*hidden);
         }
         run.both([&](int r){

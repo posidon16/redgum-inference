@@ -67,7 +67,7 @@ public:
         for(int r=0;r<2;r++){
             const auto& layer=run.c[r]->layer[l];
             const auto& w=layer.ngram;
-            if(!layer.gate || !w.striped || w.bits!=6 || w.width!=6144 || w.rows!=25600)return false;
+            if(!layer.gate || (w.bits!=ds::mx8 && (!w.striped || w.bits!=6)) || w.width!=6144 || w.rows!=25600)return false;
         }
         return true;
     }
@@ -167,7 +167,7 @@ public:
         for(int t=0;t<n;t++){
             int token=tokens[t];
             auto x=side[0].input+t*hidden;
-            for(int i=0;i<hidden;i++)x[i]=bf(run.embed.value(token*size_t(hidden)+i));
+            run.embed.copy(token,x);
             std::copy_n(x,hidden,side[1].input+t*hidden);
             if(!run.reader)for(int i=0;i<2;i++){
                 Engram::Embedding data;

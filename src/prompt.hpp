@@ -203,8 +203,7 @@ struct PromptRunner {
                     embeddings[t]=*visual->rows[base+t];
                     return;
                 }
-                for(int i=0;i<hidden;i++)
-                    embeddings[t][i]=bf(run.embed.value(ids[base+t]*size_t(hidden)+i));
+                run.embed.copy(ids[base+t],embeddings[t].data());
             });
             run.both([&](int r){part[r]->begin(base,n,embeddings.data());});tick(0);
             int assignments=0,active=0;

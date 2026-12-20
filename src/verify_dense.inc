@@ -267,9 +267,15 @@ void gram_load(State* a,const U* x,int n,Stream s){
 // The two ranks receive identical input rows. Only the output rows
 // are divided. Every local dot retains its original reduction order.
 void gram_half(State* a,int n,Quant w,int rank,Stream s){
-    if(!w.striped || w.bits!=6 || w.width!=6144 || w.rows!=25600 || unsigned(rank)>1)
+    if((w.bits!=ds::mx8 && (!w.striped || w.bits!=6)) || w.width!=6144 || w.rows!=25600 || unsigned(rank)>1)
         throw std::runtime_error("Engram geometry");
     int off=rank*12800;
+    if(w.bits==ds::mx8){
+        w.q+=off*w.width;
+        w.sc+=(off/32)*(w.width/32);
+        w.rows=12800;
+        return parallel_linear(a,n,&w,offsetof(State,ngram),offsetof(State,kvtable)+off*sizeof(U),s,1,false);
+    }
     w.q+=off*4608;
     w.sc+=off*384;
     w.base+=off*24;
@@ -294,6 +300,10 @@ void first(State* a,int n,const ds::Layer& l,Stream s,bool ready){
     if(l.gate){
         bool fused=link_width(n) && l.ngram.bits==6 && l.ngram.striped &&
                     l.ngram.width==6144 && l.ngram.rows==25600;
+        if(!ready && l.ngram.bits==ds::mx8){
+            parallel_linear(a,n,&l.ngram,offsetof(State,ngram),offsetof(State,kvtable),s,1,false);
+            ready=true;
+        }
         if(!ready && fused)link_trial(a,n,2,l,3,s);
         for(int t=0;t<n;t++){
             if(!ready && !fused)ds::linear(l.ngram,a[t].ngram,a[t].kvtable,s);
@@ -301,7 +311,7 @@ void first(State* a,int n,const ds::Layer& l,Stream s,bool ready){
         }
     }
     prepare_head<<<n,256,0,s>>>(a,l.attn.norm);
-    if(l.qa.bits!=ds::mx8 && link_width(n) && l.qa.width==5120 && l.kv.width==5120 && l.qa.rows==1280 &&
+    if(link_width(n) && l.qa.width==5120 && l.kv.width==5120 && l.qa.rows==1280 &&
        l.kv.rows==512 && l.qa.striped==(l.qa.bits==6) && l.kv.striped==l.qa.striped){
         link_trial(a,n,0,l,4,s);
     }else links_and_inputs<<<dim3(498,n),128,0,s>>>(a,l.qa,l.kv,l.attn);
@@ -326,7 +336,7 @@ __global__ void gate_values(State* a,int width,const float* table,ds::Link link)
 }
 void shared(State* a,int n,const ds::Layer& l,const float* table,Stream s){
     if(l.gu.bits!=6 && l.gu.bits!=8 && l.gu.bits!=ds::mx8)throw std::runtime_error("shared gate type");
-    if(l.gu.bits!=ds::mx8 && link_width(n) && l.gu.width==5120 && l.gu.rows==2*l.shared_width &&
+    if(link_width(n) && l.gu.width==5120 && l.gu.rows==2*l.shared_width &&
        l.gu.striped==(l.gu.bits==6) && (l.shared_width==1280 || l.shared_width==1024)){
         link_trial(a,n,1,l,4,s);
     }else linked_gate<<<dim3(50+l.gu.rows/4,n),128,0,s>>>(a,l.gu,l.ffn);

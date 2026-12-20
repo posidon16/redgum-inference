@@ -70,8 +70,42 @@ __global__ void tiled_byte(State* __restrict__ a,Quant w,ds::Link link){
     }
 }
 
+// Preserve each dot product's scalar order while sharing one decoded
+// MXFP8 weight stream across all active verification positions.
+template<int N,bool gate>
+__global__ void native_links(State* __restrict__ a,Quant w,Quant kv,ds::Link link){
+    if(blockIdx.x<50){ds::link_waves(a+blockIdx.y,link);return;}
+    int r=((blockIdx.x-50)*N+blockIdx.y)*4+threadIdx.x/32;
+    int lane=threadIdx.x&31;
+    unsigned from=gate?offsetof(State,work)+offsetof(ds::Post,x):offsetof(State,x);
+    unsigned to=gate?offsetof(State,gated):offsetof(State,qr);
+    if constexpr(!gate){
+        if(r>=1280){w=kv;r-=1280;to=offsetof(State,key);}
+    }
+    if(r>=w.rows)return;
+    float sums[N]={};
+    #pragma unroll 2
+    for(int col=lane*8;col<5120;col+=256){
+        float v[8];
+        ds::native_coefficients<ds::mx8>(w,r,col,v);
+        accumulate<N>(sums,a,from,col,v);
+    }
+    #pragma unroll
+    for(int t=0;t<N;t++){
+        auto dest=reinterpret_cast<U*>(reinterpret_cast<B*>(a+t)+to);
+        float value=ds::sum(sums[t]);
+        if(!lane)dest[r]=narrow(value);
+    }
+}
+
 template<int N> void dispatch_tile(State* a,int part,const ds::Layer& l,Stream s){
-    if(part==0){
+    if(part==0 && l.qa.bits==ds::mx8){
+        dim3 g(50+(448+N-1)/N,N);
+        native_links<N,false><<<g,128,0,s>>>(a,l.qa,l.kv,l.attn);
+    }else if(part==1 && l.gu.bits==ds::mx8){
+        dim3 g(50+(l.gu.rows/4+N-1)/N,N);
+        native_links<N,true><<<g,128,0,s>>>(a,l.gu,{},l.ffn);
+    }else if(part==0){
         constexpr int r=N==4?2:4;
         dim3 g(50+(1792/(4*r)+N-1)/N,N);
         if(l.qa.bits==5)tiled_link<N,5,r,1,false,true><<<g,128,0,s>>>(a,l.qa,l.kv,l.attn);
@@ -151,6 +185,9 @@ template<int N> void link_select(State* a,int part,const ds::Layer& l,int mode,S
     else throw std::runtime_error("unknown link mode");
 }
 void link_trial(State* a,int n,int part,const ds::Layer& l,int mode,Stream s){
+    if(mode && ((part==0 && l.qa.bits==ds::mx8) || (part==1 && l.gu.bits==ds::mx8)))mode=4;
+    if(part==2 && l.ngram.bits==ds::mx8)
+        return parallel_linear(a,n,&l.ngram,offsetof(State,ngram),offsetof(State,kvtable),s,1,false);
     if(!mode){
         if(part==0)links_and_inputs<<<dim3(498,n),128,0,s>>>(a,l.qa,l.kv,l.attn);
         else if(part==1)linked_gate<<<dim3(50+l.gu.rows/4,n),128,0,s>>>(a,l.gu,l.ffn);

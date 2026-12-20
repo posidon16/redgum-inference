@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -26,6 +27,11 @@ class NativeDense {
         int fd=-1;
         ~File(){if(fd>=0)close(fd);}
     } file;
+    struct Mapping {
+        void* ptr=MAP_FAILED;
+        size_t bytes=0;
+        ~Mapping(){if(ptr!=MAP_FAILED)munmap(ptr,bytes);}
+    } tokens;
     static void check(bool ok,const std::string& msg){
         if(!ok)throw std::runtime_error("native dense: "+msg);
     }
@@ -64,8 +70,23 @@ public:
             pos+=e.bytes;
         }
         check(pos==h.size,"incomplete dense file");
+        const auto& emb=entries.at("token_embd.weight");
+        check(emb.rows==129280 && emb.cols==5120 && emb.offset==65536,"embedding geometry");
+        // Keep the BF16 vocabulary reclaimable under memory pressure. It
+        // costs 1.23 GiB if held in an anonymous buffer for the whole run.
+        tokens.bytes=emb.bytes;
+        tokens.ptr=mmap(nullptr,emb.bytes,PROT_READ,MAP_PRIVATE|MAP_POPULATE,file.fd,emb.offset);
+        check(tokens.ptr!=MAP_FAILED,"map BF16 embeddings");
+    }
+    bool matches(const std::string& name,int64_t rows,int64_t cols)const{
+        auto it=entries.find(name);
+        return it!=entries.end() && it->second.rows==rows && it->second.cols==cols;
     }
     bool enabled()const{return file.fd>=0;}
+    const uint16_t* embedding()const{
+        check(tokens.ptr!=MAP_FAILED,"missing native vocabulary");
+        return static_cast<const uint16_t*>(tokens.ptr);
+    }
     bool load(const std::string& key,int rows,int cols,std::vector<uint8_t>& data,
               std::vector<uint8_t>& scales)const{
         const auto& e=entries.at(key);
@@ -77,7 +98,7 @@ public:
         if(!bf){
             scales.resize(n/1024);
             read(e.offset+n,scales.data(),scales.size());
-            for(auto scale:scales)check(scale!=255,"invalid scale");
+            for(auto scale:scales)if(!scale || scale==255)throw std::runtime_error("invalid 1214 scale "+key);
         }
         return bf;
     }
