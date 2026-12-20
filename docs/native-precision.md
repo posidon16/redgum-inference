@@ -446,3 +446,25 @@ over-limit image request was rejected. The image-context sequence read
 4.11 GiB physically. The lowest available memory during the quality,
 cache and image checks was 15.29 GiB of system RAM and 553 and 768 MiB
 of VRAM. These figures apply to this single active request configuration.
+
+## Comparison after storage migration
+
+A host-only compatibility worker loaded the saved v0.1 dense planes and
+used the verified native files for MXFP4 experts and Engram. It used
+2,464 GPU slots and the v0.1 scheduling profile. This is a separate
+comparison from the fresh control using the untouched v0.1 checkpoint.
+
+In one pass it produced exactly the same 35 answers, token counts and
+stop reasons as the original v0.1 control. It ran at 60.63 mixed tokens/s,
+1,257.90 code prompt tokens/s and 1,312.92 tool prompt tokens/s with
+15.32 logical cores on average. The six short quality checks passed. The
+additional coding checks scored three out of five on both weight sets.
+Both gave 12 for the slice whose correct sum is 9. Both calculated 482
+but ignored the digits-only instruction. The compatibility worker finished
+its explanation and the native response reached the 256-token cap.
+
+The native candidate met the throughput targets while restoring original
+precision. The small difference between 60.30 on two native passes and
+60.63 on one compatibility pass does not establish a speed advantage for
+either. These few coding examples also cannot establish a general quality
+improvement.
