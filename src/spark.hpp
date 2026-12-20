@@ -1,0 +1,195 @@
+#pragma once
+#include "draft.hpp"
+#include "draft_mirror.hpp"
+#include "spark_gpu.h"
+#include "resident.hpp"
+#include "verify_device.hpp"
+
+namespace flash::spark {
+class Engine {
+    Runner& run;
+    Vector* embeds=nullptr;
+    int* result=nullptr;
+    static constexpr size_t per_expert=3*matrix_bytes;
+    // Each rank receives a contiguous group of q/o heads, half the
+    // shared channels, and the corresponding half of every routed expert.
+    void install(const Layout& m,int r){
+        Card& c=*run.c[r];c.select();
+        auto& d=gpu[r];
+        auto old=c.bytes;
+        auto f=[&](std::string name,int n,int k=0){
+            auto z=m.read<float>(name,n,k);
+            return c.upload(z.data(),z.size());
+        };
+        auto b=[&](std::string name,int n,int k,int split=0){
+            auto z=m.read<u16>(name,n,k);
+            if(split==1)return c.upload(z.data()+r*z.size()/2,z.size()/2);
+            if(split==2){
+                for(int j=0;j<n;j++)std::memmove(z.data()+j*k/2,z.data()+j*k+r*k/2,k);
+                return c.upload(z.data(),z.size()/2);
+            }
+            if(split==3){
+                // Preserve gate then up order in each half.
+                auto size=z.size()/4;
+                std::memmove(z.data(),z.data()+r*size,2*size);
+                std::memmove(z.data()+size,z.data()+(2+r)*size,2*size);
+                return c.upload(z.data(),size*2);
+            }
+            return c.upload(z.data(),z.size());
+        };
+        require(!c.taps && !c.trial_taps,"draft already installed");
+        c.taps=c.allocate<u16>(window*3*hidden);
+        c.trial_taps=c.allocate<u16>(6*3*hidden);
+        d.a=c.allocate<ds::State>(width);
+        d.context=c.allocate<u16>(6*hidden);
+        d.keys=c.allocate<u16>(6*512);
+        d.query=c.allocate<u16>(width*16384);
+        d.table=device_lut(c.hot.get());
+        d.norm=f("dspark.enc.output_norm.weight",hidden);
+        d.outnorm=f("dspark.output_norm.weight",hidden);
+        d.main=b("dspark.fc.weight",hidden,3*hidden);
+        if(!r){
+            d.prev=b("dspark.markov_w1.weight",vocab,markov);
+            d.next=b("dspark.markov_w2.weight",vocab,markov);
+            d.scores=c.allocate<float>(width*vocab);
+            d.path=c.allocate<int>(width);
+            d.margin=c.allocate<float>(width);
+            margins=c.pinned<float>(width);
+            result=c.pinned<int>(width);
+            embeds=c.pinned<Vector>(2);
+            for(int k=0;k<hidden;k++)embeds[1][k]=bf(run.embed.value(noise*size_t(hidden)+k));
+        }
+        for(int i=0;i<stages;i++){
+            auto& l=d.l[i];
+            auto p="blk."+std::to_string(i+40)+".";
+            auto link=[&](std::string name){
+                auto q=p+"hc_"+name;
+                return ds::Link{f(q+"_fn.weight",24,4*hidden),f(q+"_scale.weight",3),
+                                f(q+"_base.weight",24),f(p+name+"_norm.weight",hidden)};
+            };
+            l.attn=link("attn");l.ffn=link("ffn");
+            l.qa=b(p+"attn_q_a.weight",1280,hidden);
+            l.qb=b(p+"attn_q_b.weight",32768,1280,1);
+            l.kv=b(p+"attn_kv.weight",512,hidden);
+            l.qr_norm=f(p+"attn_q_a_norm.weight",1280);
+            l.kv_norm=f(p+"attn_kv_a_norm.weight",512);
+            l.sink=f(p+"attn_sinks.weight",64)+r*32;
+            auto oa=c.allocate<u16>(4*1024*4096);
+            for(int g=0;g<4;g++){
+                auto z=m.read<u16>(p+"attn_output_a.g"+std::to_string(4*r+g)+".weight",1024,4096);
+                HIP_OK(hipMemcpy(oa+g*z.size(),z.data(),z.size()*2,hipMemcpyHostToDevice));
+            }
+            l.oa=oa;
+            l.ob=b(p+"attn_output_b.weight",hidden,8192,2);
+            l.router=f(p+"glm_router.weight",count,hidden);
+            l.bias=f(p+"glm_router.correction",count);
+            l.gu=b(p+"ffn_gate_up_shexp.weight",4*mid,hidden,3);
+            l.down=b(p+"ffn_down_shexp.weight",hidden,2*mid,2);
+            l.cache=c.allocate<u16>((window+width)*512);
+        }
+        size_t dense=c.bytes-old;
+        slots[r]=c.allocate<u8>(stages*count*per_expert);
+        for(int i=0;i<stages;i++)d.l[i].weights=slots[r]+i*count*per_expert;
+        printf("draft rank=%d dense_plus_scratch=%zu expert_bytes=%zu total=%.3f GiB\n",r,dense,
+            stages*count*per_expert,(c.bytes-old)/double(GiB));
+    }
+public:
+    spark_gpu::Device gpu[2]{};
+    float* margins=nullptr;
+    int grouped=0; // bit 0 batches residuals, bit 1 batches initial rows
+    void join_stage(int r,ds::Stream stream){
+        if(grouped&1)verify::join(gpu[r].a,gpu[1-r].a,width,stream);
+        else for(int i=0;i<width;i++)ds::finish_experts(gpu[r].a+i,gpu[1-r].a[i].ffn,stream);
+    }
+    int walk_mode=0;
+    float walk_threshold=0;
+    u8* slots[2]{};
+    std::unique_ptr<Mirror> mirror;
+    Engine(Runner& r,const Layout& m,bool loan=false):run(r){
+        if(loan)mirror=std::make_unique<Mirror>();
+        Guard guard;
+        for(int i=0;i<2;i++){guard.check();guard.throttle();install(m,i);}
+        m.model.release_cache();
+        Direct reader(m.model,4);
+        std::vector<u8> buf[2];
+        for(auto& b:buf)b.resize(4*per_expert);
+        for(int j=0;j<stages*count;j+=4){
+            if(j%32==0){guard.check();guard.throttle();}
+            reference::parallel(4,[&](int k){
+                auto raw=reader.read(k,40+j/count,(j+k)%count);
+                for(int t=0;t<2;t++)pack_rank<false>(raw,t,buf[t].data()+k*per_expert);
+            });
+            if(mirror)for(int t=0;t<2;t++)mirror->check(t,j*per_expert,buf[t].data(),buf[t].size());
+            run.both([&](int t){
+                auto& c=*run.c[t];c.select();
+                c.put(slots[t]+j*per_expert,buf[t].data(),buf[t].size());
+            });
+        }
+        if(mirror)mirror->seal();
+    }
+    void seed(int pos,int n){
+        require(pos>=0 && n>0 && n<=128 && pos+n<=int(run.tokens.size()) &&
+                pos>=int(run.tokens.size())-128,"draft seed bounds");
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            for(int i=0;i<n;i+=6)spark_gpu::seed(gpu[r],c.taps,pos+i,std::min(6,n-i),c.stream);
+        },false);
+    }
+    std::array<int,width> propose(int anchor){
+        int pos=run.tokens.size();
+        require(anchor>=0 && anchor<vocab && pos>0 && pos+width<=flash256::capacity,"draft boundary");
+        for(int k=0;k<hidden;k++)embeds[0][k]=bf(run.embed.value(anchor*size_t(hidden)+k));
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            if(grouped&2){
+                c.put(gpu[r].a[0].x,embeds[0].data(),hidden);
+                c.put(gpu[r].a[1].x,embeds[1].data(),hidden);
+                spark_gpu::start_group(gpu[r].a,c.stream);
+            }else for(int t=0;t<width;t++){
+                auto a=gpu[r].a+t;
+                c.put(a->x,embeds[t!=0].data(),hidden);
+                ds::begin(a,c.stream);
+            }
+        },false);
+        for(int stage=0;stage<stages;stage++){
+            run.watch.layer.store(40+stage,std::memory_order_relaxed);
+            run.watch.main.set("draft_attention");
+            run.both([&](int r){
+                auto& c=*run.c[r];c.select();
+                if(stage){
+                    c.await_peer(*run.c[1-r],1);
+                    join_stage(r,c.stream);
+                }
+                spark_gpu::attention(gpu[r],stage,pos,c.stream);
+                c.announce(0);
+            },false);
+            run.watch.main.set("draft_experts");
+            run.both([&](int r){
+                auto& c=*run.c[r];c.select();
+                c.await_peer(*run.c[1-r],0);
+                spark_gpu::experts(gpu[r],stage,gpu[1-r].a,c.stream,grouped&1);
+                c.announce(1);
+            },false);
+        }
+        run.watch.main.set("draft_head");
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            c.await_peer(*run.c[1-r],1);
+            join_stage(r,c.stream);
+            verify::parallel_head(gpu[r].a,width,gpu[r].outnorm,c.lmhead,c.stream);
+            c.announce(0);
+        },false);
+        auto& c=*run.c[0];c.select();
+        c.await_peer(*run.c[1],0);
+        run.watch.main.set("draft_walk");
+        if(walk_mode)spark_gpu::test_walk(gpu[0],gpu[1].a,anchor,c.stream,walk_mode,walk_threshold);
+        else spark_gpu::walk(gpu[0],gpu[1].a,anchor,c.stream);
+        run.watch.main.set("draft_readback");
+        c.get(result,gpu[0].path,width);c.get(margins,gpu[0].margin,width);c.sync();
+        std::array<int,width> ids;
+        std::copy_n(result,width,ids.data());
+        for(int id:ids)require(id>=0 && id<vocab,"draft id range");
+        return ids;
+    }
+};
+}

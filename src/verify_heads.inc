@@ -1,0 +1,75 @@
+namespace verify {
+__device__ inline float rot_pair(float v,int j,int pos,bool yarn){
+
+    if(j<448 || !pos)return v;
+    int i=(j-448)/2;
+    float freq=powf(yarn?160000.f:10000.f,-i*(1.f/32.f));
+    if(yarn){
+        constexpr float ratio=65536.f/(2.f*3.141592653589793f);
+        float lo=floorf(32.f*logf(ratio/32.f)/logf(160000.f));
+        float hi=ceilf(32.f*logf(ratio)/logf(160000.f));
+        float ramp=fmaxf(0.f,fminf(1.f,(i-lo)/(hi-lo)));
+        freq*=1.f-ramp+ramp/16.f;
+    }
+    float sine,cosine;sincosf(freq*pos,&sine,&cosine);
+    return v*cosine+((j&1)?1.f:-1.f)*__shfl_xor(v,1,32)*sine;
+}
+
+template<int Heads,int Roll,int Waves> __global__ void score_group(State* a,int start,int ratio){
+    int z=blockIdx.z, n=length(start+z+1,ratio);
+    int lane=threadIdx.x&31, h=blockIdx.y*Heads, group=blockIdx.x*Waves+threadIdx.x/32;
+    if(group*8>=n)return;
+    a+=z;
+    float d[Heads][8]={};
+    #pragma unroll Roll
+    for(int j=lane;j<512;j+=32){
+        ds::Eight k=ds::tiles(a)[group*512+j];
+        #pragma unroll
+        for(int b=0;b<Heads;b++){
+            float q=ds::widen(a->qb[(h+b)*512+j]);
+            #pragma unroll
+            for(int i=0;i<8;i++)d[b][i]+=q*ds::widen(k[i]);
+        }
+    }
+    #pragma unroll
+    for(int b=0;b<Heads;b++){
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            float v=ds::sum(d[b][i])*0.04419417382415922f;
+            if(!lane && group*8+i<n)a->logits[(h+b)*641+group*8+i]=v;
+        }
+    }
+}
+template<int Heads,int D> __global__ void values_group(State* a,int start,int ratio){
+    int pos=start+blockIdx.z,n=length(pos+1,ratio);
+    int h=blockIdx.y*Heads,t=threadIdx.x+blockIdx.x*32;
+    a+=blockIdx.z;
+    float v[Heads]={};
+    const float* scores=a->logits+641*h;
+    int j=0;
+    for(;j+D<=n;j+=D){
+        ds::Eight row[D/8];
+        #pragma unroll
+        for(int i=0;i<D/8;i++)row[i]=ds::tiles(a)[(j/8+i)*512+t];
+        #pragma unroll
+        for(int b=0;b<Heads;b++){
+            #pragma unroll
+            for(int i=0;i<D;i++)v[b]+=scores[b*641+j+i]*ds::widen(row[i/8][i%8]);
+        }
+    }
+    for(;j<n;j+=8){
+        ds::Eight row=ds::tiles(a)[j/8*512+t];
+        #pragma unroll
+        for(int b=0;b<Heads;b++){
+            #pragma unroll
+            for(int i=0;i<8;i++)if(j+i<n)v[b]+=scores[b*641+j+i]*ds::widen(row[i]);
+        }
+    }
+    #pragma unroll
+    for(int b=0;b<Heads;b++){
+        float tmp=ds::widen(ds::narrow(v[b]/scores[b*641+640]));
+        float out=ds::widen(ds::narrow(rot_pair(tmp,t,-pos,ratio!=0)));
+        a->qb[(h+b)*512+t]=ds::roundtrip<false>(out);
+    }
+}
+}

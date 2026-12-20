@@ -1,0 +1,257 @@
+"""Redgum loopback adapter for OpenCode. Never executes tools."""
+import http.client, ipaddress, json, os, re, secrets, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from jinja2.exceptions import TemplateError
+
+import serve
+
+HOST='127.0.0.1'
+LAN=ipaddress.ip_network('127.0.0.1/32')
+PORT=18082
+FOLDER=Path(os.environ['REDGUM_TOKENIZER'])
+FMT=serve.Formatter(FOLDER)
+START='<｜DSML｜ calls>'
+END='</｜DSML｜ calls>'
+INVOKE=re.compile(r'<｜DSML｜ invoke name="([^"]+)">\s*(.*?)</｜DSML｜ invoke>',re.S)
+PARAM=re.compile(r'<｜DSML｜ parameter name="([^"]+)" string="(true|false)">(.*?)</｜DSML｜ parameter>',re.S)
+LIMIT=8*1024*1024
+BUSY=threading.BoundedSemaphore(4)
+
+def parse_block(text,names):
+    if not text.startswith(START) or not text.rstrip().endswith(END):return []
+    rest=text.rstrip()[len(START):-len(END)].strip()
+    calls=[]
+    while rest:
+        m=INVOKE.match(rest)
+        if not m or m[1] not in names:return []
+        args={}
+        params=m[2].strip()
+        while params:
+            p=PARAM.match(params)
+            if not p or p[1] in args:return []
+            try:args[p[1]]=p[3] if p[2]=='true' else json.loads(p[3])
+            except ValueError:return []
+            params=params[p.end():].strip()
+        calls.append(dict(id='call_'+secrets.token_hex(10),type='function',
+            function=dict(name=m[1],arguments=json.dumps(args,ensure_ascii=False))))
+        rest=rest[m.end():].strip()
+    return calls
+
+from fast_render import Renderer
+RENDER=Renderer(FMT,FOLDER)
+
+def prepare(body):
+    if not isinstance(body,dict) or body.get("model")!=serve.NAME:raise ValueError("Unknown model")
+    messages=body.get('messages')
+    if not isinstance(messages,list) or not messages:raise ValueError("Messages required")
+    tools=body.get('tools') or []
+    if body.get('tool_choice')=='none':tools=[]
+    if not isinstance(tools,list):raise ValueError('Expected function tools')
+    names=set()
+    for tool in tools:
+        if tool['type']!='function':raise ValueError('Only function tools are supported')
+        names.add(tool['function']['name'])
+    for m in messages:
+        if m['role']=='developer':m['role']='system'
+        if m['role'] not in ('system','user','assistant','tool'):raise ValueError('Invalid message role')
+        content=m.get('content') or ''
+        if isinstance(content,list):
+            if any(p.get('type')!='text' for p in content):raise ValueError('Text only')
+            content='\n'.join(p['text'] for p in content)
+        if not isinstance(content,str):raise ValueError('Expected text')
+        m['content']=content
+        for tc in m.get('tool_calls') or []:
+            fn=tc['function']
+            if isinstance(fn['arguments'],str):fn['arguments']=json.loads(fn['arguments'] or '{}')
+            if not isinstance(fn['arguments'],dict):raise ValueError('Invalid call arguments')
+    prompt=RENDER.template.render(messages=messages,tools=tools,enable_thinking=False,add_generation_prompt=True)
+    ids=RENDER.ids(prompt)
+    data={k:v for k,v in body.items() if k in {'model','temperature','seed','top_p','n','max_tokens','max_completion_tokens'}}
+    if 'max_tokens' not in data and 'max_completion_tokens' not in data:
+        data['max_tokens']=min(8192,serve.MAX_CTX-len(ids))
+    data.update(prompt=ids,stream=True,stream_options=dict(include_usage=True))
+    return data,names
+
+# Optional bounded diagnostics. No prompts, outputs, tool names or headers.
+TIMING_END=time.monotonic()+int(os.getenv("OPENCODE_TIMING_SECONDS","0"))
+# The worker may be loading a long prefix or waiting for the model SSD.
+# Keep the SSE connection alive without counting a comment as model output.
+class Events:
+    interval=20.
+    def __init__(self,out):
+        self.out=out
+        self.lock=threading.Lock()
+        self.stop=threading.Event()
+        self.last=time.monotonic()
+        self.thread=threading.Thread(target=self.run,name='sse-keepalive',daemon=True)
+    def write(self,chunk,final=False):
+        with self.lock:
+            if final:self.stop.set()
+            self.out.write(chunk)
+            self.out.flush()
+            self.last=time.monotonic()
+    def run(self):
+        while not self.stop.wait(self.interval):
+            with self.lock:
+                if self.stop.is_set():return
+                if time.monotonic()-self.last<self.interval/2:continue
+                try:
+                    self.out.write(b': keep-alive\n\n')
+                    self.out.flush()
+                except (OSError,ValueError):return
+    def __enter__(self):
+        self.thread.start()
+        return self
+    def __exit__(self,*args):
+        self.stop.set()
+        self.thread.join()
+
+
+
+class Chat(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(90)
+    def log_message(self,*args):pass
+    def reply(self,status,value):
+        data=json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def error(self,status,msg):self.reply(status,dict(error=dict(message=msg,type='invalid_request_error')))
+    def allowed(self):
+        return self.headers.get('Host','').split(':')[0]==HOST and not self.headers.get('Origin')
+    def do_GET(self):
+        if not self.allowed():return self.error(403,'Local clients only')
+        if self.path not in ('/health','/v1/models','/v1/models/'+serve.NAME):return self.error(404,'Unknown path')
+        conn=http.client.HTTPConnection('127.0.0.1',18081,timeout=5)
+        try:
+            conn.request('GET','/health' if self.path=='/health' else '/v1/models')
+            res=conn.getresponse()
+            data=json.load(res)
+            self.reply(res.status,data['data'][0] if self.path.endswith(serve.NAME) else data)
+        except (OSError,http.client.HTTPException):self.error(503,'Worker unavailable')
+        finally:conn.close()
+    def do_POST(self):
+        if not self.allowed():return self.error(403,'Local clients only')
+        if self.path!='/v1/chat/completions':return self.error(404,'Use /v1/chat/completions')
+        if not BUSY.acquire(False):return self.error(429,'Server busy')
+        conn=http.client.HTTPConnection('127.0.0.1',18081,timeout=3600)
+        self.started=False
+        self.start_time=time.monotonic()
+        self.measure=self.start_time<TIMING_END
+        self.trace=secrets.token_hex(4) if self.measure else None
+        if self.measure:print(f"ttft start id={self.trace}",flush=True)
+        try:
+            size=int(self.headers.get('Content-Length','0'))
+            if not 0<size<=LIMIT:return self.error(413,'Expected up to 8 MiB')
+            body=json.loads(self.rfile.read(size))
+            data,names=prepare(body)
+            self.prepared=time.monotonic()
+            conn.request('POST','/v1/completions',json.dumps(data,ensure_ascii=False).encode(),{'Content-Type':'application/json'})
+            res=conn.getresponse()
+            if res.status!=200:return self.reply(res.status,json.load(res))
+            self.chat(body,names,res)
+        except (ValueError,KeyError,TypeError,AttributeError,RecursionError,TemplateError,OverflowError):
+            if not self.started:self.error(400,'Invalid chat request or tool schema')
+        except (BrokenPipeError,ConnectionResetError):pass
+        except (OSError,http.client.HTTPException):
+            if not self.started:self.error(503,'Worker unavailable')
+        finally:
+            conn.close()
+            BUSY.release()
+    def chat(self,body,names,res):
+        if not body.get('stream',False):return self.forward(body,names,res,None)
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream')
+        self.send_header('Cache-Control','no-cache')
+        self.end_headers()
+        self.started=True
+        with Events(self.wfile) as events:
+            self.forward(body,names,res,events)
+    def forward(self,body,names,res,events):
+        stream=events is not None
+        info=dict(id='chatcmpl-'+secrets.token_hex(12),created=int(time.time()),model=serve.NAME,
+                  object='chat.completion.chunk' if stream else 'chat.completion')
+        def send(obj):
+            events.write(('data: '+json.dumps(obj,ensure_ascii=False)+'\n\n').encode())
+        visible=raw=None
+        def mark(kind):
+            nonlocal visible
+            if self.measure and visible is None:
+                visible=time.monotonic()-self.start_time
+                print(f"ttft first id={self.trace} kind={kind} elapsed={visible:.4f}",flush=True)
+        def delta(value,finish=None):
+            send(dict(info,choices=[dict(index=0,delta=value,finish_reason=finish)]))
+            if self.measure and visible is None:
+                if value.get("tool_calls"):mark("tool")
+                elif (value.get("content") or "").strip():mark("text")
+        out=[]
+        def emit(s):
+            if not s:return
+            if stream:delta(dict(content=s))
+            else:out.append(s)
+        if stream:
+            delta(dict(role='assistant',content=''))
+        pending=''
+        reason=usage=None
+        times={}
+        for line in res:
+            if not line.startswith(b'data: '):continue
+            if line.strip()==b'data: [DONE]':break
+            part=json.loads(line[6:])
+            if 'error' in part:
+                if stream:send(part)
+                else:self.reply(503,part)
+                return
+            if 'usage' in part:
+                usage=part['usage']
+                times=part.get('timings') or {}
+            for item in part['choices']:
+                if item['finish_reason']:reason=item['finish_reason']
+                if self.measure and raw is None and item.get('text'):
+                    raw=time.monotonic()-self.start_time
+                pending+=item.get('text') or ''
+                if not names:
+                    emit(pending);pending=''
+                elif START not in pending:
+                    pos=pending.rfind('<')
+                    if pos<0 or not START.startswith(pending[pos:]):pos=len(pending)
+                    emit(pending[:pos]);pending=pending[pos:]
+                elif not pending.startswith(START):
+                    pos=pending.index(START)
+                    emit(pending[:pos]);pending=pending[pos:]
+        if not usage or not reason:raise ValueError('Incomplete stream')
+        calls=parse_block(pending,names) if names and reason=='stop' else []
+        if calls:reason='tool_calls'
+        else:emit(pending)
+        if stream:
+            for i,call in enumerate(calls):delta(dict(tool_calls=[dict(call,index=i)]))
+            delta({},reason)
+            if (body.get('stream_options') or {}).get('include_usage'):
+                send(dict(info,usage=usage,choices=[]))
+            events.write(b'data: [DONE]\n\n',final=True)
+        else:
+            message=dict(role='assistant',content=''.join(out) or (None if calls else ''))
+            if calls:message['tool_calls']=calls
+            self.reply(200,dict(info,usage=usage,choices=[dict(index=0,message=message,finish_reason=reason)]))
+
+            if calls or message['content'].strip():mark("nonstream")
+        if self.measure:
+            print("ttft done",json.dumps(dict(id=self.trace,prepared=round(self.prepared-self.start_time,4),
+                  raw=raw,first=visible,total=time.monotonic()-self.start_time,
+                  prompt=usage.get("prompt_tokens"),output=usage.get("completion_tokens"),
+                  reused=times.get("cache_n"),prefill=times.get("prompt_seconds"),
+                  decode=times.get("decode_seconds")),separators=(",",":")),flush=True)
+
+class LocalNet(ThreadingHTTPServer):
+    def verify_request(self,request,client_address):
+        return ipaddress.ip_address(client_address[0]) in LAN
+
+if __name__=='__main__':
+    with LocalNet((HOST,PORT),Chat) as server:
+        print('Redgum OpenCode endpoint',HOST,PORT,flush=True)
+        server.serve_forever()

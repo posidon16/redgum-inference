@@ -1,0 +1,190 @@
+#pragma once
+#include "movement.hpp"
+#include "suffix.hpp"
+#include "prefix_cache.hpp"
+#include "block_trial.hpp"
+#ifdef FLASH_SPARK
+#include "spark.hpp"
+#include "draft_policy.hpp"
+#endif
+
+namespace flash {
+// Old slots remain valid until after() commits the previous transfer.
+// Do not teach the placement policy about rejected routes. Replay accepted
+// positions in token order, then schedule one set of transfers per block.
+class ServiceBlock {
+    BlockTrial<6> block;
+    struct Placement {
+        Dynamic& source;
+        int start;
+        ds::Selection routes[6][layers]{};
+        int hits[6][layers]{},ready[layers]{};
+        Plan at(int pos,Runner& run,int l,const ds::Selection& route){
+            int t=pos-start;
+            // All positions in a layer share the same snapshot, even
+            // when a copy finishes inside the layer or before commit.
+            if(!t)ready[l]=source.available();
+            auto p=source.plan_for(run,l,route,ready[l]);
+            routes[t][l]=route;
+            hits[t][l]=p.local;
+            return p;
+        }
+        void publish(Runner& run,int keep){
+            for(int t=0;t<keep;t++)for(int l=0;l<layers;l++){
+                auto plan=source.prepare(run,l,routes[t][l],ready[l]);
+                require(plan.local==hits[t][l],"slot changed during block");
+                run.hist[plan.local]++;
+            }
+            source.after();
+        }
+    };
+public:
+    PrefixCache* chat_cache=nullptr;
+    explicit ServiceBlock(Runner& r,int version):block(r){block.version=version;}
+    void wide_wait(int count){
+        require(count>=0 && count<=65536,"wide verification hint");
+        block.wide_wait=count;
+    }
+    void balance_workers(){block.stage_weights();block.balance=true;}
+    void use_store(AssistStore* cache,const Heat* heat){
+        require(!cache || (block.balance && block.version==13),"assist cache verifier");
+        block.assist_store=cache;block.heat=heat;
+    }
+    void report_splits(){
+        if(block.gram_blocks){
+            printf("early Engram blocks=%ld first=%ld second=%ld\n",
+                   block.gram_blocks,block.gram_early[0],block.gram_early[1]);
+            block.gram_blocks=block.gram_early[0]=block.gram_early[1]=0;
+        }
+        if(block.partial){
+            printf("partial down groups two=%ld three=%ld\n",block.split_groups[0],block.split_groups[1]);
+            block.split_groups[0]=block.split_groups[1]=0;
+        }
+    }
+    auto& staging(){return block.buffers;}
+    void mapped_results(){
+        require(block.version>=7,"grouped result buffers require the grouped gather");
+        block.direct_rows=true;
+    }
+    void grouped_hint(int mode){
+        require(mode>=0 && mode<=2,"grouped wakeup mode");
+        block.hint_mode=mode;
+    }
+    struct Request {
+        int ready[6]{},head=0,tail=0;
+        int calls=0,offered=0,accepted=0,skipped=0;
+        double elapsed=0,drafting=0;
+        int seeded=0,early=0,late=0,swapped=0;
+        bool queued()const{return head<tail;}
+        int pop(){require(queued(),"empty ready list");return ready[head++];}
+    };
+#ifdef FLASH_SPARK
+    spark::Engine* head=nullptr;
+    bool trace=false,early_moves=false,short_tail=false;
+    float threshold=0;
+    DraftPolicy policy;
+#endif
+    // Evaluate known input rows with the full target at decode widths.
+    // Publish every input, including the final one. No speculative tokens.
+    int append(Runner& run,Dynamic& source,std::span<const int> rows){
+        int best=-1;
+        block.trace_cost=false;
+        while(!rows.empty()){
+            int n=std::min<int>(6,rows.size());
+            Placement view{source,int(run.tokens.size())};
+            block.propose(rows.first(n),view);
+            best=block.keep(n);
+            view.publish(run,n);
+            rows=rows.subspan(n);
+            if(rows.empty())for(int r=0;r<2;r++)
+                std::copy_n(block.logits(r,n-1),64640,run.c[r]->logits);
+        }
+        return best;
+    }
+    bool attempt(Request& q,Runner& run,Dynamic& source,int token,int remaining){
+        require(!q.queued() && remaining>0,"unexpected verifier step");
+#ifdef FLASH_SPARK
+        int cap=5;
+        if(head){
+            cap=DraftPolicy::budget(int(run.tokens.size()),remaining,short_tail);
+            if(!cap)return false;
+        }else
+#endif
+        if(remaining<3)return false;
+        int ids[6]={token};
+        int count=0;
+        auto begin=std::chrono::steady_clock::now();
+#ifdef FLASH_SPARK
+        double draft_time=0;
+        if(head){
+            int pos=run.tokens.size();
+            StepWatch::Token token_watch(run.watch,pos);
+            run.watch.main.set("draft_seed");
+            int start=std::max(q.seeded,pos-spark::window);
+            require(pos>start,"stale draft state");
+            head->seed(start,pos-start);
+            auto path=head->propose(token);
+            std::copy(path.begin(),path.end(),ids+1);
+            q.seeded=pos;
+            // The draft uses its own expert slots. At this boundary
+            // no target code has consulted the next block's slot map.
+            if(early_moves && source.transfers && source.transfers->pending){
+                int pending=source.transfers->pending;
+                if(source.transfers->commit_ready()){
+                    q.early++;q.swapped+=pending;
+                    source.note(65535);
+                }else q.late++;
+            }
+            static_assert(spark::width==5);
+            count=policy.choose(head->margins,threshold,cap);
+            draft_time=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+            q.drafting+=draft_time;
+            if(!count){
+                q.skipped++;
+                if(trace){
+                    auto v=head->margins;
+                    printf("draft_skip pos=%d cap=%d draft_ms=%.4f gap=%.9g gaps=%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                        pos,cap,1000*draft_time,v[0],v[0],v[1],v[2],v[3],v[4]);
+                }
+            }
+        }else
+#endif
+        count=suffix(run.tokens,token,std::span<int>(ids+1,std::min(5,remaining-1)));
+        if(!count)return false;
+#ifdef FLASH_SPARK
+        block.trace_cost=head && trace;
+#endif
+        const bool markers=chat_cache && chat_cache->may_preview();
+        if(markers)count=TurnMarkers::shape(std::span<int>(ids+1,count));
+        Placement view{source,int(run.tokens.size())};
+        block.propose(std::span<const int>(ids,count+1),view,true);
+        if(markers){
+            int extra=TurnMarkers::extra(std::span<const int>(ids+1,count),
+                                         std::span<const int>(block.top,count));
+            if(extra){
+                block.preview_pair();
+                chat_cache->preview(view.start,extra);
+            }
+        }
+        auto d=block.greedy();
+        view.publish(run,1+d.accepted);
+        q.head=0;q.tail=d.accepted+1;
+        std::copy_n(ids+1,d.accepted,q.ready);
+        q.ready[d.accepted]=d.next;
+        q.calls++;q.offered+=count;q.accepted+=d.accepted;
+        double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+        q.elapsed+=elapsed;
+#ifdef FLASH_SPARK
+        if(head && trace){
+            const auto& z=block.cost;
+            printf("check_cost pos=%d n=%d input=%.4f route=%.4f experts=%.4f head=%.4f cold=%d distinct=%d nonempty=%d\n",
+                   view.start,count+1,z.input,z.route,z.experts,z.head,z.cold,z.distinct,z.nonempty);
+            auto v=head->margins;
+            printf("proposal pos=%d kept=%d offered=%d cap=%d draft_ms=%.4f check_ms=%.4f gaps=%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                view.start,d.accepted,count,cap,1000*draft_time,1000*(elapsed-draft_time),v[0],v[1],v[2],v[3],v[4]);
+        }
+#endif
+        return true;
+    }
+};
+}

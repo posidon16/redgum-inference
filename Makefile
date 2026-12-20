@@ -1,0 +1,40 @@
+# Redgum, dual gfx1201 reference worker
+CXX := clang++
+SDK ?= /opt/rocm
+HIP := $(SDK)/lib/llvm/bin/clang++
+BIN := build/bin
+export TMPDIR := $(abspath build)
+COMMON := -O3 -Wall -Wextra -Werror
+HIPFLAGS := --rocm-path=$(SDK) --offload-arch=gfx1201 -std=c++20
+HOSTFLAGS := -std=c++20 -march=znver2 -O3 -ffp-contract=off -Wall -Wextra -Werror -pthread -Isrc \
+             -DFLASH_PACK_SCALES=1 -DFLASH_MAPPED_UPLOAD=1 -DFLASH_PAIR_ROWS=1 -DFLASH_CLAMP=1 \
+             -DFLASH_SPARK=1 -D__HIP_PLATFORM_AMD__=1 -isystem $(SDK)/include
+HEADERS := $(wildcard src/*.hpp src/*.h src/*.inc tests/*.hpp)
+OBJECTS := $(BIN)/spark_device.o $(BIN)/prefill.o $(BIN)/upload.o
+
+.PHONY: all
+all: $(BIN)/worker build/fixtures/order
+
+$(BIN):
+	mkdir -p $@
+
+$(BIN)/upload.o: src/upload.hip $(HEADERS) Makefile | $(BIN)
+	$(HIP) $(HIPFLAGS) $(COMMON) --no-offload-compress -c $< -o $@
+
+$(BIN)/%.o: src/%.hip $(HEADERS) $(wildcard src/*.hip) Makefile | $(BIN)
+	$(HIP) $(HIPFLAGS) -ffp-contract=off $(COMMON) --no-offload-compress -DFLASH_PACK_SCALES=1 -c $< -o $@
+
+$(BIN)/worker: src/worker.cpp $(OBJECTS) $(HEADERS) Makefile | $(BIN)
+	$(CXX) $(HOSTFLAGS) $< $(OBJECTS) -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
+
+build/fixtures/order: profiles/expert-order.txt
+	mkdir -p build/fixtures
+	cp $< $@
+
+# Offline builds need no GPU. Run the numerical test explicitly on a gfx1201.
+$(BIN)/q5_six: tests/q5_six.cpp $(OBJECTS) $(HEADERS) Makefile | $(BIN)
+	$(CXX) $(HOSTFLAGS) $< $(OBJECTS) -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
+
+.PHONY: check-q5
+check-q5: $(BIN)/q5_six
+	$(BIN)/q5_six
