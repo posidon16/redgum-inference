@@ -24,6 +24,14 @@ fi
 "$python" tests/check_package.py --formatter
 if [[ "$1" == check ]]; then exec "$python" tools/preflight.py; fi
 "$python" tools/preflight.py --launch
-source profiles/dual-r9700.sh
+# Only an explicitly selected native checkpoint changes the profile.
+# Read the same magic as the loader, even if the file was renamed.
+if printf 'RGM1214\0' | cmp -s -n 8 - "$REDGUM_MODEL"; then
+    source profiles/native-r9700.sh
+    slots=2384
+else
+    source profiles/dual-r9700.sh
+    slots=2464
+fi
 exec "$python" -u server/serve.py "$REDGUM_MODEL" --folder "$REDGUM_TOKENIZER" \
-    --workers 28 --slots 2464 --port 18081
+    --workers 28 --slots "$slots" --port 18081

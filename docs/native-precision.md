@@ -215,6 +215,32 @@ files and verifies their indices, retained tensors, all experts, dense
 matrices, Engram codes, scales and page padding. For trusted provenance,
 preserve separate copies of the verified manifests.
 
+## Running the native candidate
+
+Build the worker and Python environment using the [installation
+instructions](../README.md). Use the same pinned tokenizer, DSpark file
+and optional [vision encoder](vision.md). Set `OUT` and `DRAFT` as above.
+The launcher recognises the native header and selects the
+[native profile](../profiles/native-r9700.sh) with 2,384 hot slots.
+The original main RAD retains the [v0.1 profile](../profiles/dual-r9700.sh)
+and 2,464 slots. Set the model explicitly when using `core.rgm`.
+
+```bash
+export REDGUM_MODEL="$OUT/core.rgm"
+export REDGUM_DRAFT="$DRAFT"
+export REDGUM_TOKENIZER=/path/to/tokenizer-directory
+export REDGUM_VISION=/path/to/vision.safetensors
+scripts/serve.sh check
+scripts/serve.sh worker
+```
+
+Omit the vision variable for a text-only installation. The launch check
+opens both sidecar headers, the main index and the draft. Use the separate
+streaming checker for full integrity verification. Wait for `HTTP ready`,
+then use `scripts/serve.sh adapter` from a second shell with the same
+tokenizer and Python environment. This build still handles one generation
+at a time. Only one model worker can fit on the reference machine.
+
 ## Separating precision changes from performance tuning
 
 We first loaded the original dense sidecar while retaining the BF16 Engram
