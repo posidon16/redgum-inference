@@ -28,7 +28,7 @@ These statements describe stored weights and particular operations. BF16
 activations, accumulation order, attention and speculative generation still
 matter when comparing outputs with another implementation.
 
-## Planned storage
+## Verified storage
 
 | File | Contents | GiB |
 |---|---|---:|
@@ -41,6 +41,16 @@ The old main checkpoint occupies 641.868 GiB. Its BF16 Engram plane alone
 accounts for 366.222 GiB. Both totals exclude the draft, vision, tokenizer,
 temporary inputs, migration records and runtime caches. A small host-side
 journal records which data is safe to reuse after an interruption.
+
+The new main model occupies 168.23 GiB less disk space. The table alone
+shrank by 46.67%. The primary conversion took about 66 minutes, including
+28 minutes for Engram. A second streaming check covered all 768,022,850
+rows with their scales, all 564 dense matrices, the 562 retained tensors
+and all 15,360 experts. The loader also checked each direct I/O offset.
+After confirming the new files, we reclaimed the remaining duplicate
+expert storage. The comparison setup retains about 6.7 GiB of legacy
+data and reuses the verified native expert and Engram files. That subset
+cannot run in the original unmodified v0.1 loader by itself.
 
 ## Fresh control measurements on 20 December 2026
 
@@ -288,3 +298,40 @@ layer gave 715 to 338 µs on rank 0 and 688 to 324 µs on rank 1. This
 excludes matrix multiplication, attention, routing and expert execution.
 The numerical test compares both packing paths at 2,049 positions with the
 input at the start of the scratch arena, including a partial last tile.
+
+## First complete native run
+
+This local test used 2,384 GPU expert slots, 28 configured CPU workers,
+DSpark projection mode 5, the reversible BF16 head, vision and 262,144
+positions. A private test worker allowed changes to scheduling between
+requests. The first pass used the control scheduling settings. Both API
+listeners were restricted to loopback.
+
+| Metric | First native pass | Target |
+|---|---:|---:|
+| Mixed decode, 12,957 timed tokens | 60.024 tokens/s | ≥60 |
+| Code prompt, five runs | 1,269.37 tokens/s | ≥1,250 |
+| Tool prompt, five runs | 1,339.88 tokens/s | ≥1,300 |
+| Median warm chat start, 20 requests | 183.87 ms | ≤200 |
+| Median warm follow-up, 24 requests | 208.13 ms | ≤250 |
+| Median resume, four requests | 203.89 ms | Measure |
+| Mixed suite CPU use | 15.46 logical cores | ≤16 |
+
+The first code request after startup ran at 940.56 tokens/s. Fixed and
+varied new chats had medians of 144.55 and 221.66 ms, respectively. The
+combined p95 for starts was 363.84 ms. This first pass barely clears the
+decode threshold. A single observation cannot establish repeatability.
+
+All 35 answers, token counts and stop reasons matched the earlier
+original-dense run that used the BF16 table. The six short quality checks
+passed again. Changing from v0.1 dense weights to original weights changed
+33 of the 35 outputs, with identical lengths and stop reasons. Textual
+agreement with the lower-precision control is not a quality metric.
+
+The worker read 5.28 GiB physically during prompt testing and 12.38 GiB in
+the mixed suite. The corresponding first control passes read 5.76 and
+12.62 GiB. The reduction in random reads was much smaller than the storage
+saving. Both layouts can require a full page for a single missing row, and
+the OS may retain different pages between runs. The SSD peaked at 65.85 °C.
+Minimum reported available host memory was 14.83 GiB, with 558 and 768 MiB
+of free VRAM on the two cards. The service used no swap.
