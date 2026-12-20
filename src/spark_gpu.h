@@ -24,6 +24,7 @@ struct Device {
     float* margin;
 };
 void projection(int mode);
+bool packed_projection();
 void seed(Device,const U*,int,int,Stream);
 void attention(Device,int,int,Stream);
 void start_group(State*,Stream);

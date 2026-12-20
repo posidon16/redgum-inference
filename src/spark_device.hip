@@ -7,7 +7,7 @@ constexpr int stride=sizeof(State)/sizeof(U);
 constexpr int H=5120,V=129280,N=5;
 
 // One wave per row, five independent accumulators. Both context and
-// queries use BF16 weights. Each GPU owns half of the output heads.
+// queries use BF16 weights here. Mode 5 expands the same values in registers.
 template<int K,int Batch=5,bool Fixed=false> __global__ void dense(const U* w,const U* x,U* y,int pitch,int step,int n,int rows,int start){
     int r=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x&31;
     int g=blockIdx.y;

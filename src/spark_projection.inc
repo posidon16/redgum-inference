@@ -2,8 +2,9 @@
 // The matrix modes change only proposal arithmetic. The target verifies
 // every proposal independently. Set once before starting the rank pair.
 static int projection_mode=0;
+bool packed_projection(){return projection_mode==5;}
 void projection(int mode){
-    if(mode<0 || mode>4)throw std::runtime_error("draft projection mode");
+    if(mode<0 || mode>5)throw std::runtime_error("draft projection mode");
     projection_mode=mode;
 }
 template<int K,int Waves>
@@ -75,9 +76,41 @@ template<int K> __global__ void dense_pair(const U* w,const U* x,U* y,int pitch,
     }
 }
 
+// Losslessly compressed draft. Keep the lane ownership, FMA order,
+// ring indexing and wave reduction identical to the BF16 kernel.
+template<int K,int Batch>
+__global__ void packed_dense(const U* w,const U* x,U* y,int pitch,int step,int rows,int start){
+    int g=blockIdx.y,r=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x&31;
+    auto data=reinterpret_cast<const B*>(w);
+    int height=rows*gridDim.y;
+    ds::Quant q{K,height,ds::mx8,data,data+height*K,nullptr,nullptr,nullptr};
+    float acc[Batch]={};
+    // Extra unrolling on the five-row path hurts register occupancy.
+    constexpr int roll=Batch==5?1:2;
+    #pragma unroll roll
+    for(int k=lane*8;k<K;k+=256){
+        float weights[8];
+        ds::native_coefficients<ds::mx8>(q,g*rows+r,k,weights);
+        #pragma unroll
+        for(int t=0;t<Batch;t++){
+            int i=K==15360?((start+t)&127):t;
+            ds::NativeVec u;
+            __builtin_memcpy(&u,x+i*pitch+g*K+k,16);
+            #pragma unroll
+            for(int j=0;j<8;j++)acc[t]=__builtin_fmaf(weights[j],widen(u[j]),acc[t]);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<Batch;t++){
+        float v=ds::sum(acc[t]);
+        if(!lane)y[t*step+g*rows+r]=narrow(v);
+    }
+}
 template<int K,int Batch> void launch_projection(const U* w,const U* x,U* y,int rows,Stream s,
                      int groups,int pitch,int step,int n,int start){
-    if(projection_mode>=2){
+    if(packed_projection() && (rows%32 || (start>=0)!=(K==15360)))
+        throw std::runtime_error("packed draft projection shape");
+    if(projection_mode>=2 && projection_mode<=4){
         if(rows%16 || n>6)throw std::runtime_error("draft projection shape");
         auto grid=dim3(rows/16,groups);
         if(projection_mode==2)split_projection<K,4><<<grid,128,0,s>>>(w,x,y,pitch,step,n,rows,start);
@@ -91,12 +124,16 @@ template<int K,int Batch> void launch_projection(const U* w,const U* x,U* y,int 
         return;
     }
     auto fixed=[&]<int R>(){
+        if(packed_projection()){
+            packed_dense<K,R><<<grid,128,0,s>>>(w,x,y,pitch,step,rows,start);
+            return;
+        }
         dense<K,R,true><<<grid,128,0,s>>>(w,x,y,pitch,step,R,rows,start);
     };
     if constexpr(Batch==5){
         if(n!=5)throw std::runtime_error("draft projection batch");
         // The ungrouped output B projection was faster with one row.
-        if(start<0 && rows%8==0 && (K!=4096 || groups>1)){
+        if(!packed_projection() && start<0 && rows%8==0 && (K!=4096 || groups>1)){
             dense_pair<K><<<dim3(rows/8,groups),128,0,s>>>(w,x,y,pitch,step,rows);
         }else fixed.template operator()<5>();
     }else switch(n){

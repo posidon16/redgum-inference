@@ -1,5 +1,6 @@
 #pragma once
 #include "draft.hpp"
+#include "spark_pack.hpp"
 #include "draft_mirror.hpp"
 #include "spark_gpu.h"
 #include "resident.hpp"
@@ -21,21 +22,27 @@ class Engine {
             auto z=m.read<float>(name,n,k);
             return c.upload(z.data(),z.size());
         };
+        auto matrix=[&](const u16* data,size_t size,int k){
+            if(!spark_gpu::packed_projection())return c.upload(data,size);
+            auto packed=pack_projection({data,size},k);
+            return reinterpret_cast<u16*>(c.upload(packed.data(),packed.size()));
+        };
         auto b=[&](std::string name,int n,int k,int split=0){
             auto z=m.read<u16>(name,n,k);
-            if(split==1)return c.upload(z.data()+r*z.size()/2,z.size()/2);
+            if(split==1)return matrix(z.data()+r*z.size()/2,z.size()/2,k);
             if(split==2){
                 for(int j=0;j<n;j++)std::memmove(z.data()+j*k/2,z.data()+j*k+r*k/2,k);
-                return c.upload(z.data(),z.size()/2);
+                return matrix(z.data(),z.size()/2,k/2);
             }
             if(split==3){
                 // Preserve gate then up order in each half.
                 auto size=z.size()/4;
                 std::memmove(z.data(),z.data()+r*size,2*size);
                 std::memmove(z.data()+size,z.data()+(2+r)*size,2*size);
-                return c.upload(z.data(),size*2);
+                return matrix(z.data(),size*2,k);
             }
-            return c.upload(z.data(),z.size());
+            if(name.starts_with("dspark.markov_"))return c.upload(z.data(),z.size());
+            return matrix(z.data(),z.size(),k);
         };
         require(!c.taps && !c.trial_taps,"draft already installed");
         c.taps=c.allocate<u16>(window*3*hidden);
@@ -74,12 +81,12 @@ class Engine {
             l.qr_norm=f(p+"attn_q_a_norm.weight",1280);
             l.kv_norm=f(p+"attn_kv_a_norm.weight",512);
             l.sink=f(p+"attn_sinks.weight",64)+r*32;
-            auto oa=c.allocate<u16>(4*1024*4096);
+            std::vector<u16> oa(4*1024*4096);
             for(int g=0;g<4;g++){
                 auto z=m.read<u16>(p+"attn_output_a.g"+std::to_string(4*r+g)+".weight",1024,4096);
-                HIP_OK(hipMemcpy(oa+g*z.size(),z.data(),z.size()*2,hipMemcpyHostToDevice));
+                std::copy(z.begin(),z.end(),oa.data()+g*z.size());
             }
-            l.oa=oa;
+            l.oa=matrix(oa.data(),oa.size(),4096);
             l.ob=b(p+"attn_output_b.weight",hidden,8192,2);
             l.router=f(p+"glm_router.weight",count,hidden);
             l.bias=f(p+"glm_router.correction",count);
