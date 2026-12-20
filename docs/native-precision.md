@@ -130,3 +130,129 @@ A changed sign bit on zero would fail the full digest check.
 
 Full-shard hashes establish source identity. They do not measure model
 quality, inference performance or the correctness of all runtime operations.
+
+## Reproducing the migration
+
+These commands assume the v0.1 RAD, pinned header directory, tokenizer,
+recipes and draft inputs from [conversion](conversion.md). Use Bash on Linux
+with Python 3.11 or later, NumPy, a C++20 compiler and OpenMP. Set `OLD` to
+the original main RAD and `DRAFT` to the DSpark RAD. Set `RECIPES` to the
+folder containing `sources.jsonl`, `dspark.jsonl` and `engram.safetensors`.
+Set `DRAFT_INPUTS` to the original draft shards. `SENSOR` is the model
+drive's temperature file in millidegrees Celsius. Put `WORK` and `OUT`
+on the model SSD. Use empty, separate directories for the first run.
+
+```bash
+set -euo pipefail
+T=tools/conversion
+mkdir -p "$WORK/cache" "$WORK/verified" "$OUT"
+export OMP_NUM_THREADS=12 OMP_WAIT_POLICY=PASSIVE
+g++ -O3 -std=c++20 -fopenmp -fPIC -shared "$T/engram_codec.cpp" -o "$WORK/codec.so"
+python3 "$T/recover.py" "$HEADERS" "$WORK/cache"
+python3 "$T/reassemble.py" "$HEADERS" "$OLD" "$WORK/cache" "$WORK/codec.so" \
+    "$WORK/verified" --sensor "$SENSOR"
+python3 "$T/audit.py" "$HEADERS" "$WORK/cache" "$WORK/verified" "$OLD" \
+    "$RECIPES" "$DRAFT" "$DRAFT_INPUTS" --sensor "$SENSOR"
+python3 "$T/dense.py" "$HEADERS" "$WORK/cache" "$WORK/verified" "$OUT/dense.rgd"
+plan_native() {
+    python3 "$T/migrate.py" "$HEADERS" "$1" "$WORK/cache" "$WORK/codec.so" \
+        "$WORK/verified" "$OUT" --sensor "$SENSOR" "${@:2}"
+}
+plan_native "$OLD"
+```
+
+The default migration command only estimates storage and checks inputs. To
+retain the entire source when space permits, use `plan_native "$OLD" --write`.
+This requires room for the new core and table in addition to the source.
+
+### Space-constrained conversion
+
+**This path irreversibly removes data from the original file.** Stop all
+readers and disable any automatic relaunch before renaming the checkpoint.
+Use only on a filesystem with 4 KiB blocks and hole punching. Make sure the
+source can be obtained again. The original becomes unsuitable for inference
+as soon as the first extent is released.
+
+```bash
+retired="$OLD.retiring"
+test ! -e "$retired"
+mv -T -- "$OLD" "$retired"
+sync -f "$(dirname "$retired")"
+plan_native "$retired" --consume-retired
+```
+
+Each Engram chunk contains up to 122,880 rows. The writer syncs a chunk,
+reads it back, unpacks values and scales and checks their hash against the
+record from source reconstruction. It commits that digest to SQLite before
+releasing the corresponding BF16 pages. Expert chunks each contain four
+experts. The writer checks their bytes directly and only releases original
+expert extents as needed for space. A second sensor check runs between
+chunks. At 71 °C the writer waits for the drive to reach 64 °C or below.
+
+If interrupted, rerun only the same `plan_native "$retired" --consume-retired`
+command with the same files and journal. Preserve the partial outputs, inode
+identities, reconstruction records and downloaded ranges. The writer checks
+completed chunks on restart. The finished directory includes `native.json`,
+`dense.hashes.json` and the three model files. Keep the verification records
+with the model. The worker opens the two sidecars beside `core.rgm`.
+
+```bash
+python3 "$T/check_native.py" "$OUT" --verified "$WORK/verified" --sensor "$SENSOR"
+```
+
+The [standalone checker](../tools/conversion/check_native.py) streams the
+files and verifies their indices, retained tensors, all experts, dense
+matrices, Engram codes, scales and page padding. For trusted provenance,
+preserve separate copies of the verified manifests.
+
+## Separating precision changes from performance tuning
+
+We first loaded the original dense sidecar while retaining the BF16 Engram
+plane. This isolates the precision change from the new SSD layout. Fitting
+the bigger weights required reducing GPU expert slots to 2,320. One mixed
+pass reached 56.35 tokens/s using 15.06 logical cores on average. The five
+code and tool prompts averaged 1,260.52 and 1,322.34 tokens/s respectively.
+The process read 5.07 GiB from storage during prompt testing and 12.40 GiB
+during the mixed test. Two fixed and two varied chat sequences gave median
+first responses of 186.65 ms for starts and 212.24 ms for follow-ups.
+
+All six short quality checks, 17 vision workflows and client checks passed.
+In the additional [coding checks](../tests/native_quality.py), three of five
+passed. The model found the requested identifier in the complete source file,
+located an off-by-one error and supplied the expected patch. It gave the
+right number with unwanted explanation in one test and miscalculated a
+negative-step Python slice in another. The timed 9,024-token code fixture
+omits the line defining the answer, so only the full-file fixture is scored
+for retrieval.
+
+### GPU storage and arithmetic
+
+The BF16 head occupies about 631 MiB per card. We can keep every bit of
+each value while moving fewer bytes. The [head encoder](../src/bf16_head.hpp)
+stores the sign and all seven fraction bits together, then uses four bits
+for the exponent or an escape. Escapes select the original BF16 value from
+a small per-row array. If a row exceeds capacity the entire rank uses raw
+BF16. Every compressed rank must pass a complete round trip before upload.
+Set `DS_RAW_HEAD=1` to force raw BF16.
+
+Across the two GPUs, 2,714,880 FP32 vocabulary scores at widths one through
+six matched the uncompressed calculation bit for bit. At three positions
+the head kernel took 807 and 810 µs, down from 1,061 and 1,060 µs. The
+saving applies to the head alone. Each card also freed about 154 MiB.
+
+The draft's original BF16 expansions of MXFP8 matrices can be represented
+exactly in GPU memory by choosing a valid shared exponent per 32 by 32 tile.
+[Mode 5](../src/spark_pack.hpp) refuses any coefficient requiring rounding.
+Markov matrices stay in BF16. This saves another 320 MiB per rank. All
+1,324,032 test outputs matched mode 1 across both cards, including the
+wrapped 128-position ring. Repeated kernel tests can be cache sensitive.
+End-to-end comparisons must include the target verification work.
+
+```bash
+make build/bin/native_dense build/bin/native_head build/bin/native_draft
+for rank in 0 1; do
+    ROCR_VISIBLE_DEVICES=$rank build/bin/native_dense
+    ROCR_VISIBLE_DEVICES=$rank build/bin/native_head "$OUT/dense.rgd" "$rank"
+    ROCR_VISIBLE_DEVICES=$rank build/bin/native_draft "$DRAFT" "$rank"
+done
+```
