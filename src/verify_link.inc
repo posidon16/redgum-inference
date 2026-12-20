@@ -74,8 +74,10 @@ __global__ void tiled_byte(State* __restrict__ a,Quant w,ds::Link link){
 // MXFP8 weight stream across all active verification positions.
 template<int N,bool gate>
 __global__ void native_links(State* __restrict__ a,Quant w,Quant kv,ds::Link link){
-    if(blockIdx.x<50){ds::link_waves(a+blockIdx.y,link);return;}
-    int r=((blockIdx.x-50)*N+blockIdx.y)*4+threadIdx.x/32;
+    // These two paths share one register allocation. Limiting link
+    // unrolling helps the FP8 waves keep more memory requests in flight.
+    if(blockIdx.x<50){ds::link_waves<8>(a+blockIdx.y,link);return;}
+    int r=((blockIdx.x-50)+blockIdx.y*(gridDim.x-50))*4+threadIdx.x/32;
     int lane=threadIdx.x&31;
     unsigned from=gate?offsetof(State,work)+offsetof(ds::Post,x):offsetof(State,x);
     unsigned to=gate?offsetof(State,gated):offsetof(State,qr);
@@ -83,6 +85,7 @@ __global__ void native_links(State* __restrict__ a,Quant w,Quant kv,ds::Link lin
         if(r>=1280){w=kv;r-=1280;to=offsetof(State,key);}
     }
     if(r>=w.rows)return;
+    w.width=5120;
     float sums[N]={};
     #pragma unroll 4
     for(int col=lane*8;col<5120;col+=256){
