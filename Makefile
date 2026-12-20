@@ -44,3 +44,6 @@ check-q5: $(BIN)/q5_six
 
 $(BIN)/vision_encoder: tests/vision_encoder.cpp $(BIN)/vision.o | $(BIN)
 	$(CXX) $(HOSTFLAGS) $< $(BIN)/vision.o -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
+
+$(BIN)/check_models: tools/check_models.cpp src/model.hpp src/context_size.h Makefile | $(BIN)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Isrc $< -o $@

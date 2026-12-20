@@ -5,6 +5,9 @@ Redgum is an independent inference engine for DeepSeek V4.1 Flash 1214.
 DeepSeek model weights, tokenizer files and chat templates are distributed
 separately by their respective providers.
 
-Redgum reads the RAD1 v2 checkpoint format used by Radiance. The reference
-checkpoint was prepared using a modified Radiance converter. This repository
-does not include that converter or the resulting checkpoint.
+Redgum reads the RAD1 v2 checkpoint format used by Radiance. The optional
+conversion scripts fetch and adapt pinned sources from StillDeadcode's
+Radiance project and Hero422's MXFP4 fork in a separate build directory.
+See docs/conversion.md for the revisions and modifications. The fetched
+sources retain their upstream licenses and notices. The repository does
+not bundle the converter binaries or any converted checkpoints.

@@ -6,7 +6,7 @@ See [vision results](vision-results.md) and [tested client configurations](clien
 
 ## Prepare the optional weights
 
-Use Python 3.11 or later. First [build the worker](../README.md#build-the-worker) and prepare a matching RAD text checkpoint, DSpark sidecar, tokenizer and chat template. Keep the build directory and model files on an SSD with enough room for the runtime cache. For vision, install the optional Python packages in both the frontend and adapter environments.
+Use Python 3.11 or later. First [build the worker](../README.md#build-the-worker) and [prepare a matching RAD text checkpoint, DSpark sidecar, tokenizer and chat template](conversion.md). Keep the build directory and model files on an SSD with enough room for the runtime cache. For vision, install the optional Python packages in both the frontend and adapter environments.
 
 ```bash
 python3 -m pip install -r requirements-vision.txt

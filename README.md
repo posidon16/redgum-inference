@@ -1,126 +1,94 @@
 # Redgum
 
-**Local DeepSeek V4.1 Flash 1214 inference on two AMD Radeon AI PRO R9700s.**
+Redgum runs [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on a Linux workstation with two 32 GB AMD Radeon AI PRO R9700s. We built it to use as a local coding assistant. On our machine it writes about **60 tokens a second** and handles conversations up to **256K tokens**, including screenshots.
 
-Redgum is a C++20 and HIP inference engine for a single interactive user. It splits the work across two GPUs, an EPYC CPU and an NVMe SSD. It supports a **256K context**, native MXFP4 routed experts, speculative decoding and optional screenshot input.
+The question that started this project was how to run a **642 GiB model on 64 GiB of VRAM**. The trick is that DeepSeek only uses part of the model for each token. Redgum keeps the busiest parts on the GPUs, runs other experts on the CPU and reads a large lookup table from an NVMe drive. That makes the CPU, RAM and SSD just as important to the build as the graphics cards.
 
-On the reference machine, Redgum generated **60.13 tokens/s** across 70 mixed text requests with vision enabled. On a repeated 9,024-token code prompt with cache reuse disabled, it averaged **1,256 tokens/s**. A warmed follow-up took **206 ms** to show the first text or tool call.
+[Check your hardware](docs/hardware.md) · [Prepare the model](docs/conversion.md) · [Connect a coding assistant](docs/clients.md) · [Benchmarks](#benchmarks)
 
-[Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Build](#build-the-worker) · [Vision](docs/vision.md) · [Coding assistants](docs/clients.md)
+## What it's like to use
 
-> **Developer preview.** You can build and check the worker without model weights. Running inference requires a prepared RAD1 v2 checkpoint and matching DSpark draft. This repository includes the vision weight extractor. The main checkpoint converter and model files are not included.
+Say a test fails and the error is in a screenshot. Attach the image and ask your assistant to find the failing assertion. Redgum can read the screenshot, ask the assistant to open the relevant file and use the result to suggest a fix. Your assistant controls which tools run. You can send another screenshot in the same conversation.
 
-## What you can do
+We tested screenshots with OpenCode and Aider over OpenAI Chat Completions, Codex CLI over OpenAI Responses, and Claude Code over Anthropic Messages. The server supports streaming and tool calls. Each request needs the conversation history. The [client guide](docs/clients.md) covers the supported features and limitations of each API.
 
-Attach a screenshot of a failing test, ask your coding assistant to find the relevant code, then send a second screenshot to check the fix. Redgum reads images alongside text and streams replies or function calls. Your client decides which tools to run and returns their results.
-
-| Interface | Local endpoint | Tested with screenshot input |
-|---|---|---|
-| OpenAI Chat Completions | `POST /v1/chat/completions` | OpenCode, Aider |
-| OpenAI Responses | `POST /v1/responses` | Codex CLI |
-| Anthropic Messages | `POST /v1/messages` | Claude Code |
-
-All four clients read the expected and actual values from an attached test failure. Separate SDK tests covered streaming, token accounting and tool calls with screenshots in the results. The APIs implement stateless subsets. Send the complete conversation on each turn. See [client configurations and tested versions](docs/clients.md).
+**Can two people use it at once?** They can connect and submit requests. Redgum generates one reply at a time. The API accepts up to four simultaneous POST requests, so three can wait while one generates. A fifth gets HTTP 429. A long request can hold up a short one, and switching chats can evict cached work. See [what parallel generation would require](docs/hardware.md#concurrency).
 
 ## Benchmarks
 
-### Text generation and prompt processing
+If you mostly work in one chat, the most useful number is how long it takes for the next reply to start. On our machine that was about **0.2 seconds** after warm-up. The first request with a fresh conversation prefix took **7.09 seconds**. Redgum has to read the uncached input before it can start answering.
 
-We tested one request at a time on the [reference system](#reference-system). Both builds used the same text weights and full expert routing. The vision column measures text requests with image support enabled.
-
-| Measurement | Text-only build | Vision enabled |
+| What we measured | Text only | Image support enabled |
 |---|---:|---:|
-| Mixed generation, greedy decoding | 60.30 tokens/s | **60.13 tokens/s** |
-| Code prompt, 9,024 tokens, no reuse | 1,259 tokens/s | **1,256 tokens/s** |
-| Tool prompt, 8,229 tokens, no reuse | 1,316 tokens/s | **1,313 tokens/s** |
-| New chat with a cached system and tool prefix, median | 182 ms | **187 ms** |
-| Follow-up in the active chat, median | 207 ms | **206 ms** |
-| Average logical CPU cores used during mixed runs | 15.19 | **15.13** |
+| Generating replies across 70 mixed requests | 60.30 tokens/s | 60.13 tokens/s |
+| Reading 9,024 tokens of code without cache reuse | 1,259 tokens/s | 1,256 tokens/s |
+| Reading an uncached 8,229-token tool prompt | 1,316 tokens/s | 1,313 tokens/s |
+| First text or tool call in a new chat with a shared prefix cached | 182 ms | 187 ms |
+| First text or tool call on a follow-up in the active chat | 207 ms | 206 ms |
+| Average CPU use during the mixed runs | 15.19 logical cores | 15.13 logical cores |
 
-The generation test ran 35 prompts twice with prefix reuse disabled. We timed 25,914 generated tokens after the first token of each response. All 70 responses matched the saved reference for text, token counts and finish reasons. The two builds ran at different times. The observed throughput difference was 0.29%.
+Both columns use text requests, one at a time. We ran 35 prompts twice with greedy decoding and timed 25,914 generated tokens after the first token of each reply. The prompt rates measure the worker. Chat times are medians measured through the local HTTP API. They exclude network travel to another computer.
 
-Prompt rates measure the worker processing new input. Chat latency includes local HTTP and formatting through the first visible text or complete tool call. The vision build took a median **7.09 seconds** to populate a fresh conversation prefix. Once warm, the 95th percentiles were 290 ms for new chats and 277 ms for follow-ups.
+### How long does a screenshot take?
 
-[Text benchmark methodology](docs/end-to-end.md) · [Vision build results and limitations](docs/vision-results.md)
+We sent 18 different terminal screenshots twice each. Redgum read the correct error code in all 36 replies. The table shows median times for short, three-token replies.
 
-### Screenshots and long context
-
-We generated 18 terminal screenshots with different error codes and submitted each one twice. Redgum returned the correct code in all 36 replies. Each complete response contained three generated tokens.
-
-| Screenshot | Unique images | Median worker encode | Median complete response | Median exact repeat |
+| Image size | Images | Image encoding alone | Full first reply | Full reply on an exact repeat |
 |---|---:|---:|---:|---:|
 | 640 × 480 | 3 | 81 ms | 2.12 s | 97 ms |
 | 1280 × 720 | 3 | 224 ms | 2.99 s | 99 ms |
 | 1920 × 1080 | 12 | 488 ms | 3.69 s | 109 ms |
 
-Encoding covers the worker's image transfer, encoder and projection. Complete responses also include HTTP, CPU preprocessing, language-model prompt processing and generation. Three of twelve 1080p images took over 500 ms to encode. The slowest took 555 ms.
+The full time includes image preparation, reading the prompt and generating the answer. Three of the twelve 1080p images took over 500 ms to encode. A different question about the same image can still require more prompt processing.
 
-At **262,136 input positions** with eight reserved for output, Redgum correctly recalled two numbers from a screenshot at the start of the prompt. Uncached runs took 237 and 241 seconds to first visible text. An immediate repeat with the full prompt cached took 208 ms. Switching conversations can evict that history. Sustained generation speed at a full 256K context remains unmeasured.
+At the 256K limit, Redgum recovered two numbers from a screenshot at the start of a 262,136-position prompt with eight positions left for output. A cold read took about **four minutes** in each of two runs. An exact repeat took 208 ms to first text. We haven't measured sustained generation speed at that length.
 
-[Image workflows](tests/vision_workflows.py) · [Screenshot benchmark](tests/vision_screens.py) · [Long-context test](tests/vision_bench.py)
+[Text benchmark methods](docs/end-to-end.md) · [Vision measurements and caveats](docs/vision-results.md) · [Screenshot test](tests/vision_screens.py)
 
 ## How it works
 
-The prepared checkpoint occupies about **642 GiB** on disk. The two graphics cards have **64 GiB** of VRAM between them. Redgum keeps different parts of the model where they can be used efficiently.
+Redgum has a Python API server and a C++20 worker with HIP kernels. Here's what happens when you send a message.
 
-```mermaid
-flowchart TD
-    client["Coding assistant"] <-->|"Text, screenshots and tool calls"| adapter["Python API adapter"]
-    adapter <-->|"Token IDs and image data"| worker["C++20 worker"]
-    worker -->|"Schedule work"| cpu["EPYC CPU and host RAM"]
-    worker -->|"Launch HIP kernels"| gpu["Two R9700 GPUs"]
-    ssd["NVMe SSD"] -->|"Requested Engram rows"| cpu
-    cpu <-->|"Expert weights and partial results"| gpu
-```
-
-1. **Route each token.** Each of 40 layers has 384 routed experts. The router selects six of them. A shared expert also runs on every token. The reference [placement profile](profiles/expert-order.txt) starts with 2,464 expert slots on the GPUs and 12,896 experts in host RAM. [Placement](src/chat_placement.hpp) can change as the workload changes. Every selected expert still runs.
-2. **Read only the needed Engram rows.** About 366 GiB of the main checkpoint is an n-gram lookup table. [Read workers](src/engram_reads.hpp) fetch rows indexed by recent tokens while other computation proceeds.
-3. **Process new input.** The [prompt runner](src/prompt.hpp) works in chunks of up to 16,384 tokens. The [prefix cache](src/prefix_cache.hpp) restores matching attention state so a follow-up can skip earlier input. Image identity, geometry and position participate in matching.
-4. **Verify draft tokens.** For greedy generation, [DSpark](src/draft_policy.hpp) proposes several tokens when doing so is worthwhile. The [target model](src/block_trial.hpp) checks them together and accepts a matching prefix. Nonzero-temperature sampling uses direct target decoding.
-5. **Read images when present.** The [32-layer vision encoder](vision/encoder.hip) and projector turn images into model embeddings. The encoder borrows 256 MiB of existing GPU workspace and streams weights layer by layer. The worker reuses that memory for text processing between images.
-
-The routed experts retain native MXFP4 weights. Activations and Engram rows use BF16. Dense projections use the checkpoint's Q5, Q6 and Q8 formats.
+1. **Read the new part of the conversation.** The [prefix cache](src/prefix_cache.hpp) finds where the prompt diverges from the previous turn. The [vision encoder](vision/encoder.hip) turns new screenshots into embeddings using 256 MiB of borrowed GPU workspace.
+2. **Look up recent token sequences.** DeepSeek's Engram table takes about 366 GiB on disk. Redgum [reads the rows it needs](src/engram_reads.hpp) while the CPU and GPUs work on the rest of the prompt.
+3. **Run every expert the model selects.** Each of the 40 main layers picks six of 384 routed experts and also runs a shared expert. The default [placement](src/chat_placement.hpp) starts with 2,464 routed experts on the GPUs and 12,896 in host RAM. Their original MXFP4 weights and scales are preserved. Engram uses BF16, and dense projections use a mix of Q5, Q6 and Q8.
+4. **Check several possible next tokens together.** During greedy generation, [DSpark](src/draft_policy.hpp) drafts tokens when it's likely to save time. The main model [checks them](src/block_trial.hpp) and keeps the matching prefix. With a nonzero temperature, Redgum samples directly from the main model.
 
 ## Reference system
 
-| Component | Tested configuration |
-|---|---|
-| GPUs | 2 × AMD Radeon AI PRO R9700, 32 GiB each, `gfx1201` |
-| CPU | AMD EPYC 7642, four NUMA nodes, 28 configured CPU workers |
-| Memory | 256 GB installed, 235.41 GiB peak service memory during the mixed vision runs |
-| Storage | 1 TB NVMe SSD, including the main checkpoint, draft and runtime cache |
-| Software | Linux, GNU Make, host Clang 18.1.3, ROCm HIP toolchain and Python 3.11+ |
+We tested two **R9700s**, an **EPYC 7642** configured with four NUMA nodes, **256 GB RAM** and a **1 TB NVMe SSD**. The profile uses 28 CPU workers. At peak we had just 329 MiB and 499 MiB of free VRAM on the two cards.
 
-The [dual R9700 profile](profiles/dual-r9700.sh) assumes this CPU topology. The worker monitors `/sys/class/nvme/nvme0`. Check the drive mapping before starting. During the mixed runs, free VRAM fell to 329 MiB and 499 MiB on the two cards. Start with both GPUs idle. Other hardware configurations are unverified.
+**v0.1.0 is a developer preview for this hardware.** CPU numbering, memory placement and the SSD temperature sensor are specific to this setup. Read the [hardware guide](docs/hardware.md) before downloading hundreds of gigabytes. Other configurations are untested.
 
 ## Build the worker
 
-Use a C++20 host `clang++` on your `PATH` and a ROCm SDK with `lib/llvm/bin/clang++` targeting `gfx1201`. Adjust the SDK path for your installation. Run from the repository root.
+Start in the repository root on the model SSD. Install the [system dependencies](docs/hardware.md#software) first. The installer builds the worker and sets up a Python environment under `build/`. It leaves your running services alone.
 
 ```bash
 export SDK=/opt/rocm
-make -j1
-python3 tests/check_package.py
+scripts/install.sh --vision --converter
+scripts/serve.sh hardware
 ```
 
-This builds `build/bin/worker` and checks the placement order without loading weights. The Python frontend manages the worker over a private pipe. For clean rebuilds and GPU kernel tests, see [build verification](docs/reproducible-build.md).
+Omit `--vision` for text only. Omit `--converter` if you already have a matching RAD1 v2 checkpoint and DSpark draft. The [conversion guide](docs/conversion.md) walks through a small test before the full download. We verified the complete draft conversion and checked the main model layout against the deployed checkpoint. A fresh end-to-end rebuild of the 642 GiB main file with these scripts is still outstanding.
 
-### Run with prepared weights
+### Start the server
 
-You need the following files for [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214).
+Once the [model files](docs/conversion.md#what-you-get) are ready, run the worker in one terminal. For [screenshot input](docs/vision.md), also export `REDGUM_VISION` with the path to the extracted vision file.
 
-| Input | Reference size | Purpose |
-|---|---:|---|
-| Main RAD1 v2 checkpoint | 641.87 GiB | Text model including Engram |
-| Matching DSpark draft file | 7.92 GiB | Speculative generation |
-| Original `tokenizer.json` and `chat_template.jinja` | — | Prompt rendering |
-| Optional `vision.safetensors` | 926 MiB | Encoder, projector, image markers and visual routing biases |
+```bash
+export REDGUM_DIR="$PWD/build/model"
+scripts/serve.sh check
+scripts/serve.sh worker
+```
 
-The [checkpoint reader](src/model.hpp) expects a specific RAD1 v2 layout. Raw Hugging Face shards and GGUF files cannot be passed directly to the worker. Install `numactl` and allow room for a writable `build/cache` on the model SSD. The packed draft cache used about 6.72 GiB.
+Wait for `HTTP ready`, then start the API adapter from the repository root in a second terminal.
 
-For text only, install [requirements.txt](requirements.txt) in a Python environment. For image input, follow [vision setup](docs/vision.md#prepare-the-optional-weights) to install the additional dependencies and extract the original-precision tensors from selected shard ranges.
+```bash
+REDGUM_DIR="$PWD/build/model" scripts/serve.sh adapter
+```
 
-[Start the worker and adapter](docs/vision.md#start-on-the-reference-machine) with the prepared files. Leave `REDGUM_VISION` unset for text only. The adapter's API base URL is `http://127.0.0.1:18082/v1`. Use model ID `deepseek-v4.1-flash-1214`.
+Point your [coding assistant](docs/clients.md) at **`http://127.0.0.1:18082/v1`** with model ID **`deepseek-v4.1-flash-1214`**. To try a first request from a third terminal, run
 
 ```bash
 curl -fsS http://127.0.0.1:18082/v1/chat/completions \
@@ -128,10 +96,10 @@ curl -fsS http://127.0.0.1:18082/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Reply with only OK"}],"temperature":0,"max_tokens":8}'
 ```
 
-Both services bind to loopback and have no authentication. Keep them private. For a client on another machine, use a protected tunnel or an authenticated gateway. Screenshots must be inline PNG, JPEG or WebP data. Redgum accepts up to eight images per request.
+Both services listen on loopback without authentication. Keep the internal port 18081 private. For a client on another computer, use a protected tunnel or authenticated gateway to the adapter. Stop the adapter and then the worker with Ctrl+C. Allow time for the driver to release GPU memory.
 
 ## License and credits
 
-Redgum is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE). Model weights, tokenizer assets and third-party dependencies retain their own terms.
+Redgum is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE). The repository contains no model weights. The model, tokenizer and third-party tools have their own terms.
 
-[DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) provides the model and reference implementation. We used [Radiance](https://codeberg.org/StillDeadcode/radiance) and [Hero422's MXFP4 work](https://codeberg.org/Hero422/radiance/commit/8e0524c107197997137c91d12e1d15d702a24749) to prepare and evaluate the reference checkpoint. [Saber Engine](https://github.com/GGZ14/saber-engine) informed our two-GPU experiments. Redgum runs its own worker and API server.
+Thanks to [DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) for the model and reference implementation. Our conversion tooling builds on [Radiance](https://codeberg.org/StillDeadcode/radiance) and [Hero422's MXFP4 work](https://codeberg.org/Hero422/radiance/commit/8e0524c107197997137c91d12e1d15d702a24749). [Saber Engine](https://github.com/GGZ14/saber-engine) informed our two-GPU experiments.
