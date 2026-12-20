@@ -9,6 +9,27 @@ void native_coefficients(Quant w,int row,int col,float (&values)[8]){
         __builtin_memcpy(&raw,w.q+2*i,sizeof(raw));
         #pragma unroll
         for(int k=0;k<8;k++)values[k]=widen(raw[k]);
+    }else if constexpr(format==bf16_head){
+        const B* p=w.q+(i>>8)*384;
+        const int lane=(i&255)>>3;
+        W low[2],top;
+        __builtin_memcpy(low,p+lane*8,8);
+        __builtin_memcpy(&top,p+256+lane*4,4);
+        #pragma unroll
+        for(int k=0;k<8;k++){
+            W m=(low[k/4]>>(8*(k&3)))&255;
+            W e=(top>>(4*k))&15;
+            values[k]=__uint_as_float(((m&127)<<16)|((m&128)<<24)|((112+e)<<23));
+        }
+        // Identify any 0xF nibble before taking the rare exception path.
+        W pairs=top&(top>>1);
+        if(pairs&(pairs>>2)&0x11111111){
+            #pragma unroll
+            for(int k=0;k<8;k++)if(((top>>(4*k))&15)==15){
+                unsigned id=(low[k/4]>>(8*(k&3)))&255;
+                values[k]=widen(w.base[row*32+id]);
+            }
+        }
     }else{
         static_assert(format==mx8);
         uint32_t code[2];
@@ -48,6 +69,9 @@ template<> __device__ __forceinline__ float dot<mx8>(Quant w,const U* x,int row)
 }
 template<> __device__ __forceinline__ float dot<bf16_matrix>(Quant w,const U* x,int row){
     return native_dot<bf16_matrix>(w,x,row);
+}
+template<> __device__ __forceinline__ float dot<bf16_head>(Quant w,const U* x,int row){
+    return native_dot<bf16_head>(w,x,row);
 }
 __global__ void expand_mx8(Quant w,U* out,int first,int count,int pad){
     int i=(blockIdx.x*256+threadIdx.x)*8;

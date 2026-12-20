@@ -65,7 +65,7 @@ int main(int argc,char** argv)try{
         // The legacy profile asks for Q5/Q6 striping. Verify the native
         // matrix types directly instead of allocating repacking scratch.
         for(const auto& c:run.c){
-            require(c->lmhead.bits==ds::bf16_matrix,"expected BF16 output head");
+            require(c->lmhead.bits==ds::bf16_matrix || c->lmhead.bits==ds::bf16_head,"expected BF16 output head");
             for(const auto& layer:c->layer){
                 for(const auto* w:{&layer.qa,&layer.qb,&layer.kv,&layer.ob,&layer.gu,&layer.down})
                     require(w->bits==ds::mx8 && !w->striped,"expected native MXFP8 projection");

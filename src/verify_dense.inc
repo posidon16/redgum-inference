@@ -39,15 +39,15 @@ template<int N,int bits> __global__ void reused(State* a,ds::OutputGroups matric
     input+=group*w.width*sizeof(U);
     output+=group*group_step*sizeof(U);
     float sums[N]={};
-    if constexpr(bits==ds::mx8 || bits==ds::bf16_matrix){
+    if constexpr(bits==ds::mx8 || bits==ds::bf16_matrix || bits==ds::bf16_head){
         // Multiple adjacent loads can be in flight before the first
         // scale reaches the ALUs. Larger groups need more registers.
-        constexpr int roll=bits==ds::bf16_matrix?1:(N<=4?4:2);
+        constexpr int roll=bits==ds::bf16_head?(N<5?2:1):bits==ds::bf16_matrix?1:(N<=4?4:2);
         #pragma unroll roll
         for(int col=lane*8;col<w.width;col+=256){
             float coefs[8];
             ds::native_coefficients<bits>(w,r,col,coefs);
-            accumulate<N,bits==ds::mx8>(sums,a,input,col,coefs);
+            accumulate<N,bits!=ds::bf16_matrix>(sums,a,input,col,coefs);
         }
     }else if constexpr(bits==8){
         for(int t=lane*32;t<w.width;t+=1024){
@@ -130,6 +130,8 @@ template<int N> void project_many(State* a,const Quant* w,unsigned from,unsigned
         dim3 native_grid((w->rows+waves-1)/waves,count);
         return reused<N,ds::mx8><<<native_grid,waves*32,0,s>>>(a,g,from,to,w->rows,logits);
     }
+    if(w->bits==ds::bf16_head)
+        return reused<N,ds::bf16_head><<<grid,128,0,s>>>(a,g,from,to,w->rows,logits);
     if(w->bits==ds::bf16_matrix)
         return reused<N,ds::bf16_matrix><<<grid,128,0,s>>>(a,g,from,to,w->rows,logits);
     if(rows_fast<N>(a,g,count,from,to,logits,s))return;

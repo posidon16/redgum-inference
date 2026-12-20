@@ -95,6 +95,7 @@ template<int bits,class T> __global__ void gemv(Quant m,const U* x,T* out){
 template<class T> static void project(Quant w,const U* x,T* y,Stream s){
     auto grid=(w.rows+3)/4;
     if(w.bits==mx8)gemv<mx8,T><<<grid,128,0,s>>>(w,x,y);
+    else if(w.bits==bf16_head)gemv<bf16_head,T><<<grid,128,0,s>>>(w,x,y);
     else if(w.bits==bf16_matrix)gemv<bf16_matrix,T><<<grid,128,0,s>>>(w,x,y);
     else if(w.bits==5)gemv<5,T><<<grid,128,0,s>>>(w,x,y);
     else if(w.bits==6)gemv<6,T><<<grid,128,0,s>>>(w,x,y);

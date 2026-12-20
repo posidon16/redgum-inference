@@ -8,7 +8,7 @@ using U=uint16_t;
 using B=uint8_t;
 using Stream=hipStream_t;
 // Distinct format tags. Legacy tags 5, 6, 8 describe integer codes.
-inline constexpr int mx8=9,bf16_matrix=16;
+inline constexpr int mx8=9,bf16_matrix=16,bf16_head=17;
 struct Quant {
     int width,rows,bits;
     const B *q,*sc,*mn;

@@ -1,6 +1,7 @@
 // Exercise actual gfx1201 paths for original dense weights. No model inputs.
 #include "trunk.h"
 #include "batch.h"
+#include "bf16_head.hpp"
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -41,7 +42,7 @@ U bf(float x){
 float fp(U v){return std::bit_cast<float>(unsigned(v)<<16);}
 void run(int width,int format,std::mt19937& rng){
     Buffers gpu;
-    bool head=format==ds::bf16_matrix;
+    bool head=format==ds::bf16_matrix || format==ds::bf16_head;
     int groupCount=width==4096?4:1;
     std::vector<State> state(batch);
     for(auto& a:state)for(auto& x:a.qb)x=bf(float(int(rng()%8193)-4096)/4096);
@@ -55,6 +56,10 @@ void run(int width,int format,std::mt19937& rng){
         for(int i=0;i<rows*width;i++){
             if(head){
                 U v=bf(float(int(rng()%257)-128)/256);
+                if(format==ds::bf16_head){
+                    if(v==0)v=bf(0.25f);
+                    if(i%width<32)v=(i&1)?0x8000:bf(2.f);
+                }
                 memcpy(weights.data()+2*i,&v,2);
                 expected[i]=v;
             }else{
@@ -66,7 +71,13 @@ void run(int width,int format,std::mt19937& rng){
             }
         }
         auto& matrix=matrices[group];
-        matrix={width,rows,format,gpu.copy(weights),head?nullptr:gpu.copy(scales),nullptr,nullptr,nullptr};
+        if(format==ds::bf16_head){
+            flash::PackedHead packed;
+            if(!packed.encode(weights))throw std::runtime_error("unexpected head overflow");
+            packed.verify(weights);
+            matrix={width,rows,format,gpu.copy(packed.data),nullptr,nullptr,gpu.copy(packed.exceptions),nullptr};
+            if(packed.encode(std::vector<B>(width*2)))throw std::runtime_error("head overflow fallback");
+        }else matrix={width,rows,format,gpu.copy(weights),head?nullptr:gpu.copy(scales),nullptr,nullptr,nullptr};
         if(!head){
             int stride=width+(width==4096?64:0);
             std::vector<U> data(rows*stride),x(width*16),out(rows*16);
@@ -154,6 +165,7 @@ int main()try{
     std::mt19937 rng(1214);
     for(int k:{1024,1280,4096,5120,6144})run(k,ds::mx8,rng);
     run(5120,ds::bf16_matrix,rng);
+    run(5120,ds::bf16_head,rng);
     grouped(rng);
     puts("PASS native MXFP8 prefill, grouped outputs, BF16 head and 1–6 row decode");
     return 0;

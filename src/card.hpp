@@ -1,5 +1,6 @@
 #pragma once
 #include "engram.hpp"
+#include "bf16_head.hpp"
 #include "device.h"
 #include "trunk.h"
 #include <memory>
@@ -211,6 +212,17 @@ struct Card: Arena {
             return upload(tmp.data(),tmp.size());
         };
         if(q.native){
+            if(q.bfloat && key=="output.weight" && !std::getenv("DS_RAW_HEAD")){
+                require(start==0 && width==hidden && second<0,"BF16 head slice");
+                auto input=std::span<const u8>(q.q).subspan(size_t(row)*width*2,size_t(rows)*width*2);
+                PackedHead head;
+                if(head.encode(input)){
+                    head.verify(input);
+                    printf("rank=%d exact BF16 head round trip, %d rows\n",card,rows);
+                    return {width,rows,ds::bf16_head,upload(head.data.data(),head.data.size()),nullptr,nullptr,
+                            upload(head.exceptions.data(),head.exceptions.size()),nullptr};
+                }
+            }
             auto codes=sub(q.q);
             if(q.bfloat)return {width,rows,ds::bf16_matrix,codes,nullptr,nullptr,nullptr,nullptr};
             require(!(row%32) && !(n%32) && (second<0 || !(second%32)),"unaligned scale tile");

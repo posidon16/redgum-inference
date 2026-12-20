@@ -46,6 +46,7 @@ template<int bits,bool head> __global__ void project(ds::State* a,ds::Quant w){
 template<bool final> void rows(ds::State* a,ds::Quant w,int n,ds::Stream s){
     dim3 grid((w.rows+3)/4,n);
     if(w.bits==ds::mx8)project<ds::mx8,final><<<grid,128,0,s>>>(a,w);
+    else if(w.bits==ds::bf16_head)project<ds::bf16_head,final><<<grid,128,0,s>>>(a,w);
     else if(w.bits==ds::bf16_matrix)project<ds::bf16_matrix,final><<<grid,128,0,s>>>(a,w);
     else if(w.bits==6)project<6,final><<<grid,128,0,s>>>(a,w);
     else if(w.bits==5)project<5,final><<<grid,128,0,s>>>(a,w);

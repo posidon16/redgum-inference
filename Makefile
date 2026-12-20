@@ -54,3 +54,6 @@ $(BIN)/native_dense: tests/native_dense.cpp $(OBJECTS) $(HEADERS) Makefile | $(B
 .PHONY: check-native
 check-native: $(BIN)/native_dense
 	$(BIN)/native_dense
+
+$(BIN)/native_head: tests/native_head.cpp $(OBJECTS) $(HEADERS) Makefile | $(BIN)
+	$(CXX) $(HOSTFLAGS) $< $(OBJECTS) -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
