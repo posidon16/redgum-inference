@@ -1,5 +1,6 @@
 """Losslessly encode original Engram values and scales in three testable layouts."""
 import argparse
+import ctypes as ct
 import os
 from pathlib import Path
 import struct
@@ -46,19 +47,57 @@ def pack_rows(codes, scales, packing):
     return (buf.tobytes(),)
 
 
+def unpack_buffer(block,n,packing,buffer=None):
+    raw=np.frombuffer(block,'u1')
+    check(packing in (0,15) and raw.size==length(n,packing),'Invalid packed extent')
+    if buffer is None:
+        buffer=np.empty(n*264,dtype=np.uint8)
+    codes=buffer[:n*256].reshape(n,256)
+    scales=buffer[n*256:n*264].reshape(n,8)
+    if packing==15:
+        pages=raw.reshape(-1,PAGE)
+        check(not np.any(pages[:,3960:]),'Bad page padding')
+        vals=pages[:,:3960].reshape(-1,15,264)
+        full=n//15
+        if full:
+            codes[:full*15].reshape(-1,15,256)[:]=vals[:full,:,:256]
+            scales[:full*15].reshape(-1,15,8)[:]=vals[:full,:,256:]
+        if n%15:
+            check(not np.any(vals[-1,n%15:]),'Bad end padding')
+            codes[full*15:]=vals[-1,:n%15,:256]
+            scales[full*15:]=vals[-1,:n%15,256:]
+    else:
+        vals=raw.reshape(-1,264)
+        codes[:]=vals[:,:256]
+        scales[:]=vals[:,256:]
+    return memoryview(buffer)[:n*264]
+
+
 def unpack_rows(parts,n,packing):
     if packing==16:
         return parts
-    buf=np.frombuffer(parts[0],'u1')
-    if packing==15:
-        pages=buf.reshape(-1,PAGE)
-        check(not np.any(pages[:,3960:]), 'Bad page padding')
-        vals=pages[:,:3960].copy().reshape(-1,264)
-        check(not np.any(vals[n:]),'Bad end padding')
-        vals=vals[:n]
-    else:
-        vals=buf.reshape(n,264)
-    return vals[:,:256].tobytes(),vals[:,256:].tobytes()
+    data=unpack_buffer(parts[0],n,packing)
+    return bytes(data[:n*256]),bytes(data[n*256:])
+
+
+class PageCodec:
+    """Reuse buffers for all complete 32 MiB page groups."""
+    def __init__(self,path):
+        self.fn=ct.CDLL(str(path.resolve())).recover_pages
+        self.fn.argtypes=[ct.c_void_p,ct.c_char_p,ct.c_void_p,ct.c_size_t]
+        self.fn.restype=ct.c_int
+        self.src=np.empty(ROWS*512,dtype=np.uint8)
+        self.out=np.empty(length(ROWS,15),dtype=np.uint8)
+        self.buf=np.empty(ROWS*264,dtype=np.uint8)
+
+    def pack(self,layout,row,tail,start):
+        pos=layout.table+row*512
+        check(os.preadv(layout.fd,[self.src],pos)==len(self.src),'Short table read')
+        os.posix_fadvise(layout.fd,pos,len(self.src),os.POSIX_FADV_DONTNEED)
+        scales=read(tail.fileno(),ROWS*8,start*8)
+        check(self.fn(self.src.ctypes.data,scales,self.out.ctypes.data,ROWS//15)==0,
+              'Nonrepresentable BF16 table')
+        return memoryview(self.out)
 
 
 def pieces(packing,base,total,start,n):

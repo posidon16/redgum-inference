@@ -49,3 +49,31 @@ extern "C" int recover_codes(const uint16_t* input,const uint8_t* scales,uint8_t
     }
     return failed<0 || (failed&~127)!=0;
 }
+
+// Fused path for full pages in the streaming converter. Boundary pages are
+// handled by the simpler Python implementation and compared in tests.
+extern "C" int recover_pages(const uint16_t* input,const uint8_t* scales,uint8_t* output,
+                             size_t pages){
+    int failed=0;
+    #pragma omp parallel for reduction(|:failed) schedule(static)
+    for(size_t page=0;page<pages;page++){
+        uint8_t* dst=output+4096*page;
+        for(unsigned j=0;j<15;j++){
+            const size_t row=page*15+j;
+            for(int group=0;group<8;group++){
+                int scale=scales[8*row+group];
+                if(scale<116 || scale>123)failed=-1;
+                dst[264*j+256+group]=uint8_t(scale);
+                for(int k=0;k<32;k++){
+                    int a=input[256*row+32*group+k];
+                    int v=a&32767;
+                    int code=v ? lut.inverse[(v-128*scale)&65535] : 0;
+                    failed|=code;
+                    dst[264*j+32*group+k]=uint8_t(code|((a>>8)&128));
+                }
+            }
+        }
+        for(int i=3960;i<4096;i++)dst[i]=0;
+    }
+    return failed<0 || (failed&~127)!=0;
+}

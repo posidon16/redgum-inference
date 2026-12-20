@@ -1,4 +1,4 @@
-"""Build the lossless dense prefix of a Redgum 1214 checkpoint."""
+"""Build the original dense sidecar of a Redgum 1214 checkpoint."""
 import argparse
 import hashlib
 import json
@@ -11,7 +11,7 @@ from inputs import GIB, atomic, check, reserve, shard, PINS
 from recover import describe, range_path
 from reassemble import identity
 
-# The same prefix is used to test original dense weights on a legacy
+# The same sidecar is used to test original dense weights on a legacy
 # checkpoint before replacing the large table. Matrix shapes are implicit
 # in the index. All quantization tiles are whole 32x32 blocks.
 PREAMBLE = struct.Struct('<8sQQ')
@@ -84,6 +84,8 @@ def build(inputs, dest):
     reserve(dest.parent, 11*GIB)
     check(not dest.exists() and not dest.is_symlink(), 'Refusing to overwrite dense file')
     tmp=dest.with_suffix('.building')
+    side=dest.with_suffix('.hashes.json')
+    check(not side.exists() and not side.is_symlink(), 'Dense hash file already exists')
     entries=[]
     hashes={}
     with tmp.open('xb') as out:
@@ -125,9 +127,39 @@ def build(inputs, dest):
                 digest.update(block)
                 n-=len(block)
             check(digest.hexdigest()==hashes[name], f'Bad output {name}')
-    atomic(dest.with_suffix('.hashes.json'),json.dumps(hashes,indent=2).encode())
-    tmp.rename(dest)
+    atomic(side,json.dumps(hashes,indent=2).encode())
+    os.link(tmp,dest)
+    tmp.unlink()
+    d=os.open(dest.parent,os.O_DIRECTORY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
     print(f'Wrote {len(entries)} original matrices, {end/GIB:.5f} GiB')
+
+
+def verify_index(path):
+    """Check the complete sidecar against its post-assembly independent readback."""
+    hashes=json.loads(path.with_suffix('.hashes.json').read_bytes())
+    check(len(hashes)==564 and not path.is_symlink(),'Missing dense digests')
+    with path.open('rb') as f:
+        size=path.stat().st_size
+        check(f.read(PREAMBLE.size)==PREAMBLE.pack(b'RGD1214\0',size,564),'Dense preamble')
+        entries=[f.read(ENTRY.size) for _ in range(564)]
+        f.seek(START)
+        for raw,spec in zip(entries,matrices(),strict=True):
+            name,num,_,_,rows,cols=spec
+            n=2*rows*cols if num in (2,43) else rows*cols*1025//1024
+            check(raw==ENTRY.pack(name.encode(),rows,cols,f.tell(),n),'Dense index '+name)
+            h=hashlib.sha256()
+            while n:
+                b=f.read(min(8<<20,n))
+                check(b,'Short dense file')
+                h.update(b)
+                n-=len(b)
+            check(h.hexdigest()==hashes[name], 'Dense digest '+name)
+        check(f.tell()==size,'Dense tail')
+    return hashes
 
 
 if __name__=='__main__':
