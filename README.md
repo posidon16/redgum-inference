@@ -112,6 +112,6 @@ Both services bind to loopback without authentication. Keep the worker's port 18
 
 ## Licence and credits
 
-Redgum is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE). Model weights are distributed separately. The model, tokenizer and third-party tools retain their own terms.
+Redgum is licensed under [MIT](LICENSE). See [NOTICE](NOTICE). Model weights are distributed separately. The model, tokenizer and third-party tools retain their own terms.
 
 Thanks to [DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) for the model and reference implementation. Our checkpoint converter builds on [Radiance](https://codeberg.org/StillDeadcode/radiance) and [Hero422's MXFP4 work](https://codeberg.org/Hero422/radiance/commit/8e0524c107197997137c91d12e1d15d702a24749). [Saber Engine](https://github.com/GGZ14/saber-engine) informed our two-GPU experiments.
