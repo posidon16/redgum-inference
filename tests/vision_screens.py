@@ -35,7 +35,7 @@ def run(extra_hd=False):
             data = "data:image/png;base64,"+base64.b64encode(make(size,i)).decode()
             content = [dict(type="image_url",image_url=dict(url=data)),dict(type="text",text=question)]
             body = dict(messages=[dict(role="user",content=content)], model="deepseek-v4.1-flash-1214",
-                        max_tokens=12, temperature=0)
+                        max_tokens=12, temperature=0, reasoning_effort="none")
             for repeat in (0,1):
                 req = urllib.request.Request(url,json.dumps(body).encode(),{"Content-Type":"application/json"})
                 start = time.monotonic()

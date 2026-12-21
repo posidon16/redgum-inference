@@ -55,7 +55,7 @@ def image(kind, fmt="PNG"):
 
 
 def check(label, history, validate):
-    data=dict(messages=history,model=model,max_tokens=128,temperature=0)
+    data=dict(messages=history,model=model,max_tokens=128,temperature=0, reasoning_effort="none")
     req=urllib.request.Request(url,json.dumps(data).encode(),{"Content-Type":"application/json"})
     start=time.monotonic()
     with http.open(req,timeout=120) as r:

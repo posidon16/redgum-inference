@@ -22,7 +22,7 @@ def tools():
 
 
 def request(url, identity, messages, tag, word, barrier):
-    body = dict(model=MODEL, messages=messages, tools=tools(), temperature=0, max_tokens=32,
+    body = dict(model=MODEL, messages=messages, tools=tools(), temperature=0, reasoning_effort="none", max_tokens=32,
                 stream=True, stream_options=dict(include_usage=True))
     req = urllib.request.Request(url+"/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})

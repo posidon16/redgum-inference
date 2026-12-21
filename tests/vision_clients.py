@@ -13,7 +13,8 @@ url = "http://127.0.0.1:"+str(int(os.getenv("REDGUM_TEST_PORT", "18082")))
 o = OpenAI(base_url=url+"/v1", api_key="local", max_retries=0, timeout=180)
 a = Anthropic(base_url=url, api_key="local", max_retries=0, timeout=180)
 model = "deepseek-v4.1-flash-1214"
-opts = dict(model=model, temperature=0)
+opts = dict(model=model, temperature=0, reasoning_effort="none")
+messages_opts = dict(model=model, temperature=0, thinking={"type":"disabled"})
 f = io.BytesIO()
 im = Image.new("RGB",(640,480),"white")
 ImageDraw.Draw(im).rectangle((90,30,550,450), fill="blue")
@@ -65,17 +66,17 @@ def images():
     verify(c.choices[0].message.content)
     stream = o.chat.completions.create(**opts,messages=chat,max_tokens=30,stream=True)
     verify("".join(e.choices[0].delta.content or "" for e in stream if e.choices))
-    r = o.responses.create(**opts,input=resp,max_output_tokens=30,store=False)
+    r = o.responses.create(model=model, temperature=0, reasoning={"effort":"none"},input=resp,max_output_tokens=30,store=False)
     verify(r.output_text)
-    with o.responses.stream(**opts,input=resp,max_output_tokens=30,store=False) as stream:
+    with o.responses.stream(model=model, temperature=0, reasoning={"effort":"none"},input=resp,max_output_tokens=30,store=False) as stream:
         verify("".join(e.delta for e in stream if e.type=="response.output_text.delta"))
         verify(stream.get_final_response().output_text)
-    m = a.messages.create(model=model,messages=anth,max_tokens=30)
+    m = a.messages.create(**messages_opts,messages=anth,max_tokens=30)
     verify(m.content[0].text)
-    with a.messages.stream(model=model,messages=anth,max_tokens=30) as stream:
+    with a.messages.stream(**messages_opts,messages=anth,max_tokens=30) as stream:
         verify("".join(stream.text_stream))
         verify(stream.get_final_message().content[0].text)
-    count=a.messages.count_tokens(model=model,messages=anth).input_tokens
+    count=a.messages.count_tokens(model=model,messages=anth,thinking={"type":"disabled"}).input_tokens
     print('inputs',count,c.usage.prompt_tokens,r.usage.input_tokens,m.usage.input_tokens)
     assert count==c.usage.prompt_tokens==r.usage.input_tokens==m.usage.input_tokens
 
@@ -97,7 +98,7 @@ def tools():
     verify(reply.choices[0].message.content)
     first=[dict(role="user",content=[pic,dict(type="input_text",text=cmd)])]
     functions=[dict(tool,type="function",parameters=schema)]
-    with o.responses.stream(**opts,input=first,tools=functions,max_output_tokens=128,store=False) as stream:
+    with o.responses.stream(model=model, temperature=0, reasoning={"effort":"none"},input=first,tools=functions,max_output_tokens=128,store=False) as stream:
         stream.until_done()
         r=stream.get_final_response()
     tc,=[x for x in r.output if x.type=="function_call"]
@@ -105,11 +106,11 @@ def tools():
     assert tc.name==tool["name"] and json.loads(tc.arguments)=={"color":"blue"}
     result=dict(type="function_call_output",call_id=tc.call_id,output=[
         dict(type="input_text",text="Saved. Repeat just the color of the attached square."),pic])
-    reply=o.responses.create(**opts,input=first+[tc.model_dump(exclude_none=True),result],
+    reply=o.responses.create(model=model, temperature=0, reasoning={"effort":"none"},input=first+[tc.model_dump(exclude_none=True),result],
                              max_output_tokens=48,store=False)
     verify(reply.output_text)
     messages=[dict(role="user",content=[anth_pic,dict(type="text",text=cmd)])]
-    with a.messages.stream(model=model,messages=messages,tools=[dict(tool,input_schema=schema)],max_tokens=128) as stream:
+    with a.messages.stream(**messages_opts,messages=messages,tools=[dict(tool,input_schema=schema)],max_tokens=128) as stream:
         m=stream.get_final_message()
     tc,=[x for x in m.content if x.type=="tool_use"]
     print(tc.name,tc.input)
@@ -117,7 +118,7 @@ def tools():
     result=dict(type="tool_result",tool_use_id=tc.id,content=[
         dict(type="text",text="Saved. Repeat just the color of the attached square."),anth_pic])
     messages.extend([dict(role="assistant",content=m.content),dict(role="user",content=[result])])
-    reply=a.messages.create(model=model,messages=messages,max_tokens=48)
+    reply=a.messages.create(**messages_opts,messages=messages,max_tokens=48)
     verify(reply.content[0].text)
 
 
