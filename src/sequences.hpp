@@ -89,6 +89,43 @@ public:
         jobs[id]=Job{};
         jobs[id].active=true;
     }
+    // Build a ragged batch. Give every stream an anchor before assigning
+    // the remaining verifier budget. Each draft sees only its own history.
+    void step(Dynamic& source,std::span<const int> slots,int budget){
+        int ids[6]{},used=0;
+        ServiceBlock::Segment pack[4];
+        ServiceBlock::Request* requests[4];
+        unsigned seen=0;
+        require(slots.size()>=2 && slots.size()<=4 && budget>=int(slots.size()) && budget<=6,"batch size");
+        for(size_t i=0;i<slots.size();i++){
+            int id=slots[i];
+            require(id>=0 && id<4 && !(seen&(1u<<id)),"invalid stream batch");
+            seen|=1u<<id;
+            auto& j=jobs[id];
+            auto& q=j.proposals;
+            require(j.active && j.decoding && !j.temp && j.emitted>0 && j.emitted<j.limit &&
+                    j.last!=1 && !q.queued(),"invalid decode turn");
+            bind(id,false);
+            requests[i]=&q;
+            int left=slots.size()-i;
+            int extra=(budget-used-1)/left;
+            int n=1;
+            ids[used]=j.last;
+            if(extra){
+                int cap=std::min(extra,DraftPolicy::budget(run.tokens.size(),j.limit-j.emitted,verifier.short_tail));
+                if(cap)n+=verifier.draft(q,run,source,j.last,ids+used,cap);
+            }
+            run.tokens.insert(run.tokens.end(),ids+used,ids+used+n);
+            pack[i]=verifier.capture(used,n);
+            used+=n;
+        }
+        verifier.verify_pack(run,source,std::span(pack,slots.size()),std::span(ids,used),
+                             std::span(requests,slots.size()));
+        for(size_t i=0;i<slots.size();i++){
+            bind(slots[i],false);
+            run.tokens.resize(pack[i].pos+pack[i].keep);
+        }
+    }
     bool lendable()const{
         for(auto& s:slot)if(s.extent && s.base+s.extent>32768)return false;
         return true;

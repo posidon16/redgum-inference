@@ -29,8 +29,8 @@ class ServiceBlock {
             hits[t][l]=p.local;
             return p;
         }
-        void publish(Runner& run,int keep){
-            for(int t=0;t<keep;t++)for(int l=0;l<layers;l++){
+        void publish(Runner& run,int keep,unsigned mask=~0u){
+            for(int t=0;t<keep;t++)if(mask&(1u<<t))for(int l=0;l<layers;l++){
                 auto plan=source.prepare(run,l,routes[t][l],ready[l]);
                 require(plan.local==hits[t][l],"slot changed during block");
                 run.hist[plan.local]++;
@@ -39,6 +39,7 @@ class ServiceBlock {
         }
     };
 public:
+    bool profile=std::getenv("REDGUM_PROFILE_PACK")!=nullptr;
     PrefixCache* chat_cache=nullptr;
     explicit ServiceBlock(Runner& r,int version):block(r){block.version=version;}
     void bind_history(int r){block.bind_history(r);}
@@ -84,7 +85,63 @@ public:
     bool trace=false,early_moves=false,short_tail=false;
     float threshold=0;
     DraftPolicy policy;
+    int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap){
+        auto begin=std::chrono::steady_clock::now();
+        int pos=run.tokens.size();
+        StepWatch::Token token_watch(run.watch,pos);
+        run.watch.main.set("draft_seed");
+        int start=std::max(q.seeded,pos-spark::window);
+        require(pos>start,"stale draft state");
+        head->seed(start,pos-start);
+        auto path=head->propose(token);
+        std::copy_n(path.begin(),cap,ids+1);
+        q.seeded=pos;
+        // The draft uses its own expert slots. At this boundary
+        // no target code has consulted the next block's slot map.
+        if(early_moves && source.transfers && source.transfers->pending){
+            int pending=source.transfers->pending;
+            if(source.transfers->commit_ready()){
+                q.early++;q.swapped+=pending;
+                source.note(65535);
+            }else q.late++;
+        }
+        static_assert(spark::width==5);
+        int count=policy.choose(head->margins,threshold,cap);
+        double draft_time=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+        q.drafting+=draft_time;
+        if(!count){
+            q.skipped++;
+            if(trace){
+                auto v=head->margins;
+                printf("draft_skip pos=%d cap=%d draft_ms=%.4f gap=%.9g gaps=%.9g,%.9g,%.9g,%.9g,%.9g\n",
+                    pos,cap,1000*draft_time,v[0],v[0],v[1],v[2],v[3],v[4]);
+            }
+        }
+        return count;
+    }
 #endif
+    using Segment=BlockTrial<6>::Segment;
+    Segment capture(int offset,int n){return block.capture(offset,n);}
+    void verify_pack(Runner& run,Dynamic& source,std::span<Segment> pack,
+                     std::span<const int> ids,std::span<Request*> pending){
+        Placement view{source,0};
+        block.trace_cost=profile;
+        block.propose(ids,view,true,pack);
+        unsigned committed=block.accept(pack);
+        view.publish(run,ids.size(),committed);
+        for(size_t i=0;i<pack.size();i++){
+            auto& row=pack[i];
+            auto& q=*pending[i];
+            q.head=0;q.tail=row.keep;
+            std::copy_n(block.top+row.offset,row.keep,q.ready);
+            q.calls++;q.offered+=row.n-1;q.accepted+=row.keep-1;
+        }
+        if(profile){
+            auto& z=block.cost;
+            printf("pack clients=%zu rows=%zu kept=%d input=%.4f route=%.4f experts=%.4f head=%.4f cold=%d distinct=%d\n",
+                   pack.size(),ids.size(),__builtin_popcount(committed),z.input,z.route,z.experts,z.head,z.cold,z.distinct);
+        }
+    }
     // Evaluate known input rows with the full target at decode widths.
     // Publish every input, including the final one. No speculative tokens.
     int append(Runner& run,Dynamic& source,std::span<const int> rows){
@@ -116,38 +173,10 @@ public:
         int count=0;
         auto begin=std::chrono::steady_clock::now();
 #ifdef FLASH_SPARK
-        double draft_time=0;
+        double draft_time=q.drafting;
         if(head){
-            int pos=run.tokens.size();
-            StepWatch::Token token_watch(run.watch,pos);
-            run.watch.main.set("draft_seed");
-            int start=std::max(q.seeded,pos-spark::window);
-            require(pos>start,"stale draft state");
-            head->seed(start,pos-start);
-            auto path=head->propose(token);
-            std::copy(path.begin(),path.end(),ids+1);
-            q.seeded=pos;
-            // The draft uses its own expert slots. At this boundary
-            // no target code has consulted the next block's slot map.
-            if(early_moves && source.transfers && source.transfers->pending){
-                int pending=source.transfers->pending;
-                if(source.transfers->commit_ready()){
-                    q.early++;q.swapped+=pending;
-                    source.note(65535);
-                }else q.late++;
-            }
-            static_assert(spark::width==5);
-            count=policy.choose(head->margins,threshold,cap);
-            draft_time=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
-            q.drafting+=draft_time;
-            if(!count){
-                q.skipped++;
-                if(trace){
-                    auto v=head->margins;
-                    printf("draft_skip pos=%d cap=%d draft_ms=%.4f gap=%.9g gaps=%.9g,%.9g,%.9g,%.9g,%.9g\n",
-                        pos,cap,1000*draft_time,v[0],v[0],v[1],v[2],v[3],v[4]);
-                }
-            }
+            count=draft(q,run,source,token,ids,cap);
+            draft_time=q.drafting-draft_time;
         }else
 #endif
         count=suffix(run.tokens,token,std::span<int>(ids+1,std::min(5,remaining-1)));

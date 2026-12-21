@@ -396,6 +396,19 @@ struct Dynamic:Resident {
             // upload prefix used for this layer on both ranks.
             record.push_back(p.local|(ready<<8));
         }
+        // Optional benchmark trace of committed target routes, no token IDs.
+        static FILE* path=[]{
+            auto name=std::getenv("REDGUM_COMMITTED_ROUTES");
+            FILE* f=name?std::fopen(name,"wbx"):nullptr;
+            require(!name || f,"opening routing trace");
+            return f;
+        }();
+        if(path){
+            u16 row[8]={u16(l),u16(p.local)};
+            std::copy_n(route.id,chosen,row+2);
+            require(std::fwrite(row,sizeof(row),1,path)==1,"writing routing trace");
+            if(l==layers-1)std::fflush(path);
+        }
         hits+=p.local;evaluated+=chosen;
         return p;
     }

@@ -48,14 +48,29 @@ class Echo:
         self.first = threading.Event()
         self.release = threading.Event()
         self.pending = None
+        self.grouped = []
 
     def readline(self):
+        if self.grouped:
+            return self.grouped.pop(0)
         if self.pending:
             line, self.pending = self.pending, None
             return line
         command = self.stdin.getvalue().splitlines()[-1].split()
         verb, slot = command[:2]
         self.records.append((verb, slot))
+        if verb == "group":
+            ids = command[3:]
+            assert len(set(ids)) == int(slot) and len(ids) <= int(command[2]) <= 6
+            for number in ids:
+                token, pos = self.steps[number]
+                self.steps[number] = token, pos+1
+                if pos == 30:
+                    self.grouped.extend([f"tokens {number} 1\n", "time .2 .4 0\n"])
+                    del self.steps[number]
+                else:
+                    self.grouped.append(f"tokens {number} {token} {token}\n")
+            return self.grouped.pop(0)
         if verb == "begin":
             self.first.set()
             if not self.release.wait(4):
@@ -76,8 +91,15 @@ class Echo:
 
 class Streams(unittest.TestCase):
     def test_overlapping_output_and_cancel(self):
+        self.overlap(1)
+
+    def test_packed_output_and_cancel(self):
+        self.overlap(4)
+
+    def overlap(self, batch):
         ipc = Echo()
         scheduler = Scheduler(ipc, ipc, 262144)
+        scheduler.batch = batch
         self.addCleanup(scheduler.close)
         results = [[], [], [], []]
 
@@ -92,7 +114,7 @@ class Streams(unittest.TestCase):
             batches = [pool.submit(request, i) for i in range(4)]
             self.assertTrue(ipc.first.wait(2))
             with scheduler.wake:
-                self.assertTrue(scheduler.wake.wait_for(lambda: len(scheduler.waiting)==3, 2))
+                self.assertTrue(scheduler.wake.wait_for(lambda: len(scheduler.waiting)+len(scheduler.live)==4, 3))
             ipc.release.set()
             for i, future in enumerate(batches):
                 if i == 1:
@@ -104,5 +126,6 @@ class Streams(unittest.TestCase):
                     self.assertEqual(results[i], [10+i]*60)
         self.assertEqual({s for verb,s in ipc.records[:6] if verb=="begin"}, {"0","1","2","3"})
         self.assertIn("cancel", [v for v,s in ipc.records])
+        self.assertEqual(any(v=='group' for v,s in ipc.records), batch>1)
         self.assertFalse(ipc.steps)
         self.assertIsNone(scheduler.failure)

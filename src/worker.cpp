@@ -563,6 +563,32 @@ int main(int argc,char** argv)try{
             source.transfers->cache=reuse.get();
         }
     };
+    auto finish=[&](Sequences::Job& job,PrefixCache* prefix){
+        int n=job.length(),emitted=job.emitted,reused=job.reused;
+        auto& first=job.first;
+        auto& begin=job.begin;
+        auto& proposals=job.proposals;
+        drain();
+        const auto moves=job.moves;
+        const auto wait=job.wait;
+        double prompt=std::chrono::duration<double>(first-begin).count();
+        double decode=std::chrono::duration<double>(Clock::now()-first).count();
+        if(prefix)prefix->finish(n);
+        fprintf(out,"time %.9f %.9f %d\n",prompt,decode,reused);fflush(out);
+        printf("moves=%ld wait=%.6f hits=%.2f%%\n",source.transfers->moved-moves,source.transfers->waited-wait,
+               100.*source.hits/std::max(1L,source.evaluated));
+        if(proposals.early || proposals.late)
+            printf("draft_moves early=%d late=%d weights=%d\n",proposals.early,proposals.late,proposals.swapped);
+        if(proposals.drafting)printf("%sdraft calls=%d elapsed=%.6f\n",after_suite?"quality_":"",
+                                     proposals.calls+proposals.skipped,proposals.drafting);
+        if(verifier)printf("%slookup calls=%d proposed=%d kept=%d seconds=%.6f\n",
+            after_suite?"quality_":"",proposals.calls,proposals.offered,proposals.accepted,proposals.elapsed);
+        if(after_suite)printf("quality_");
+        printf("request n=%d out=%d pp=%.2f tg=%.2f ms_stage",n,emitted,(n-reused)/prompt,(emitted-1)/decode);
+        for(double v:run.times)printf(" %.3f",v/(n+emitted-1));
+        printf("\n");
+        if(streams)job=Sequences::Job{};
+    };
     // A command runs one bounded prefill slice or one verified draft
     // group. The original synchronous protocol remains available.
     auto single_prefix=std::move(prefix);
@@ -586,6 +612,31 @@ int main(int argc,char** argv)try{
             break;
         }
         std::istringstream in(line);
+        if(streams && line.starts_with("group ")){
+            int count=0,budget=0,ids[4]{};
+            std::string command;
+            require(bool(in>>command>>count>>budget) && count>=2 && count<=4,"group command");
+            for(int i=0;i<count;i++)require(bool(in>>ids[i]),"group id");
+            decode_mode(true,streams->lendable(),false);
+            streams->step(source,std::span(ids,count),budget);
+            for(int i=0;i<count;i++){
+                int id=ids[i];
+                auto& j=streams->jobs[id];
+                fprintf(out,"tokens %d",id);
+                do{
+                    j.last=j.proposals.pop();
+                    fprintf(out," %d",j.last);
+                    if(++j.emitted%128==0)source.guard.check();
+                }while(j.proposals.queued());
+                fprintf(out,"\n");
+                if(j.emitted==j.limit || j.last==1){
+                    auto* cache=streams->bind(id,false);
+                    finish(j,cache);
+                }
+            }
+            fflush(out);
+            continue;
+        }
         int slot=0,base=0,keep=1,chunk=flash256::capacity;
         std::string op="begin";
         if(streams){
@@ -750,26 +801,7 @@ int main(int argc,char** argv)try{
             fprintf(out,"\n");fflush(out);
             if(emitted<max_tokens && job.last!=1)continue;
         }
-        drain();
-        const auto moves=job.moves;
-        const auto wait=job.wait;
-        double prompt=std::chrono::duration<double>(first-begin).count();
-        double decode=std::chrono::duration<double>(Clock::now()-first).count();
-        if(prefix)prefix->finish(n);
-        fprintf(out,"time %.9f %.9f %d\n",prompt,decode,reused);fflush(out);
-        printf("moves=%ld wait=%.6f hits=%.2f%%\n",source.transfers->moved-moves,source.transfers->waited-wait,
-               100.*source.hits/std::max(1L,source.evaluated));
-        if(proposals.early || proposals.late)
-            printf("draft_moves early=%d late=%d weights=%d\n",proposals.early,proposals.late,proposals.swapped);
-        if(proposals.drafting)printf("%sdraft calls=%d elapsed=%.6f\n",after_suite?"quality_":"",
-                                     proposals.calls+proposals.skipped,proposals.drafting);
-        if(verifier)printf("%slookup calls=%d proposed=%d kept=%d seconds=%.6f\n",
-            after_suite?"quality_":"",proposals.calls,proposals.offered,proposals.accepted,proposals.elapsed);
-        if(after_suite)printf("quality_");
-        printf("request n=%d out=%d pp=%.2f tg=%.2f ms_stage",n,emitted,(n-reused)/prompt,(emitted-1)/decode);
-        for(double v:run.times)printf(" %.3f",v/(n+emitted-1));
-        printf("\n");
-        if(streams)job=Sequences::Job{};
+        finish(job,prefix);
     }
     drain();
     if(analyze){

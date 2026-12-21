@@ -1,6 +1,7 @@
 """Single writer for the worker protocol. HTTP clients never own a GPU turn."""
 from collections import deque
 from dataclasses import dataclass, field
+import os
 import queue
 import threading
 import time
@@ -24,6 +25,7 @@ class Request:
     count: int = 0
     remaining: int = 0
     admitted: float = 0.
+    times: list = field(default_factory=list)
 
     @property
     def extent(self):
@@ -50,6 +52,11 @@ def reserve(job, active, capacity):
 
 class Scheduler:
     def __init__(self, proc, reader, capacity):
+        self.batch = int(os.getenv("REDGUM_BATCH_CLIENTS", "1"))
+        self.rows = int(os.getenv("REDGUM_BATCH_ROWS", "6"))
+        if not 1 <= self.batch <= WIDTH or not 0 <= self.rows <= 6:
+            raise ValueError("invalid batch parameters")
+        self.profiling = os.getenv("REDGUM_PROFILE_TIME") == "1"
         self.writer = proc.stdin
         self.reader = reader
         self.capacity = capacity
@@ -107,18 +114,40 @@ class Scheduler:
                     # Decode in bounded groups. Let cold requests consume the
                     # full prompt chunk when no stream needs a decode turn.
                     chunk = 1024 if any(x.count for x in self.live if x is not job) else 16384
-                finished, packet = self._turn(job, chunk)
+                    group = self._batch(job)
+                if len(group) > 1:
+                    print("group", len(group), max(len(group), self.rows), *(x.slot for x in group),
+                          file=self.writer, flush=True)
+                    replies = [self._reply(x, self._read()) for x in group]
+                else:
+                    replies = [self._turn(job, chunk)]
                 with self.wake:
-                    if finished:
-                        self.live.remove(job)
-                    if packet is not None:
-                        job.replies.put_nowait(packet)
+                    for x, (finished, packet) in zip(group, replies):
+                        if finished:
+                            self.live.remove(x)
+                        if packet is not None:
+                            x.replies.put_nowait(packet)
         except Exception as error:
             with self.wake:
                 self.shutdown = True
                 self.failure = error
                 self.wake.notify_all()
             raise
+
+    def _batch(self, job):
+        def eligible(x):
+            return x.count and not x.params[2] and not x.cancel.is_set() and not x.replies.full()
+        group = [job]
+        if self.batch > 1 and eligible(job):
+            # Only group adjacent decode turns. A waiting prefill, sampling
+            # request or cancellation keeps its place in the rotation.
+            while len(group) < min(self.batch, len(self.live)) and eligible(self.live[0]):
+                group.append(self.live[0])
+                self.live.rotate(-1)
+            if len(group) == len(self.live):
+                # Rotate the first claim on any spare draft rows.
+                self.live.rotate(-1)
+        return group
 
     def _select(self):
         while not self.shutdown:
@@ -171,6 +200,11 @@ class Scheduler:
             self.writer.buffer.write(job.images[index][1].data)
             self.writer.buffer.flush()
             fields = self._read()
+        return self._reply(job, fields)
+
+    def _reply(self, job, fields):
+        slot = job.slot
+        ids, limit = job.params[:2]
         if len(fields) < 3 or fields[1] != str(slot):
             raise RuntimeError("response slot mismatch")
         if fields[0] == "prefill":
@@ -183,6 +217,8 @@ class Scheduler:
             raise RuntimeError("unexpected response type")
         tokens = list(map(int, fields[2:]))
         job.count += len(tokens)
+        if self.profiling:
+            job.times.append((time.monotonic(), job.count))
         if (len(tokens)>6 or job.count>limit or 1 in tokens[:-1] or
                 any(t<0 or t>=129280 for t in tokens)):
             raise RuntimeError("invalid output group")
@@ -193,5 +229,7 @@ class Scheduler:
             raise RuntimeError("missing timing record")
         timing = dict(prompt_seconds=float(data[1]), decode_seconds=float(data[2]),
                       cache_n=int(data[3]), queue_seconds=job.admitted-job.created)
+        if self.profiling:
+            timing["local_token_groups"] = job.times
         result = job.count, "stop" if tokens[-1]==1 else "length", timing
         return True, (tokens, result)

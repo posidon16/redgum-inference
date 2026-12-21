@@ -49,12 +49,19 @@ public:
     ~EngramReads(){close();}
     void begin(std::span<const int> history,int n){
         require(n>=1 && n<=max_positions && history.size()>=size_t(n),"Engram block length");
+        std::span<const int> rows[max_positions];
+        for(int t=0;t<n;t++)rows[t]=history.first(history.size()-n+t+1);
+        begin(std::span(rows,n));
+    }
+    void begin(std::span<const std::span<const int>> histories){
+        int n=histories.size();
+        require(n>=1 && n<=max_positions,"Engram history count");
         {
             std::lock_guard guard(lock);
             require(!remaining[0] && !remaining[1],"outstanding Engram reads");
             if(error)std::rethrow_exception(error);
             for(int l=0;l<2;l++)for(int t=0;t<n;t++)
-                ids[l][t]=table.address(l?14:1,history.first(history.size()-n+t+1));
+                ids[l][t]=table.address(l?14:1,histories[t]);
             remaining[0]=remaining[1]=n*heads;
             next=0;limit=2*n*heads;
         }

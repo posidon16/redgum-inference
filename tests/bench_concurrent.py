@@ -67,7 +67,18 @@ def summary(rows):
     finish = max(r["end"] for r in rows)
     first = min(r["first"] for r in rows)
     shared = max(0., min(r["end"] for r in rows) - max(r["first"] for r in rows))
-    return dict(wall=finish-begin, shared_s=shared, n=len(rows),
+    joint = {}
+    times = [r["server"].get("local_token_groups") for r in rows]
+    if all(times):
+        begin_all = max(t[0][0] for t in times)
+        end_all = min(t[-1][0] for t in times)
+        if end_all > begin_all:
+            def at(t, when):
+                return max(c for s,c in t if s <= when)
+            actual = [(at(t, end_all)-at(t, begin_all))/(end_all-begin_all) for t in times]
+            joint = dict(joint_s=end_all-begin_all, joint_decode=sum(actual),
+                         joint_users=[round(x, 2) for x in actual])
+    return dict(**joint, wall=finish-begin, shared_s=shared, n=len(rows),
                 output_per_s=sum(r["completion"] for r in rows)/(finish-begin),
                 group_decode=sum(r["completion"]-1 for r in rows)/(finish-first),
                 ttft50=statistics.median(r["ttft"] for r in rows),

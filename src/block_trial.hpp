@@ -33,6 +33,64 @@ public:
         for(int l=0;l<layers;l++)ends.rings[l]=layer[l].ring;
         for(int i=0;i<3;i++)ends.pairs[i]=layer[2+6*i].pair;
     }
+    // Each segment starts at an independently positioned causal boundary.
+    // Its history span is stable across vector swaps until commit.
+    struct Segment {
+        int offset=0,pos=0,n=0,keep=0;
+        std::span<const int> history;
+        struct State {
+            verify::Ends ends;
+            u16 *taps,*keys[4],*rows[4];
+            ds::Layer view(ds::Layer layer,int l)const{
+                layer.ring=ends.rings[l];
+                if(l>=2){
+                    int j=std::min(3,(l-2)/6);
+                    layer.compressed=rows[j];layer.keys=keys[j];
+                    if(j<3 && l==2+6*j)layer.pair=ends.pairs[j];
+                }
+                return layer;
+            }
+        } state[2]{};
+    };
+    Segment capture(int offset,int n){
+        Segment part{};
+        part.offset=offset;part.n=n;part.pos=int(run.tokens.size())-n;
+        part.history=run.tokens;
+        for(int r=0;r<2;r++){
+            auto& s=part.state[r];
+            auto& d=*run.c[r];
+            s.ends=side[r].ends;s.taps=d.taps;
+            for(int i=0;i<4;i++){
+                auto& l=d.layer[2+6*i];
+                s.keys[i]=l.keys;s.rows[i]=l.compressed;
+            }
+        }
+        return part;
+    }
+    unsigned accept(std::span<Segment> pack){
+        unsigned committed=0;
+        int offset=0;
+        for(auto& part:pack){
+            require(part.offset==offset && offset+part.n<=pending,"bad packed commit");
+            int k=1;
+            while(k<part.n && top[offset+k-1]!=1 && top[offset+k-1]==part.history[part.pos+k])k++;
+            part.keep=k;
+            committed|=((1u<<k)-1)<<offset;
+            offset+=part.n;
+        }
+        require(pending && offset==pending,"missing packed rows");
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            for(size_t i=0;i<pack.size();i++){
+                auto& p=pack[i];
+                auto& s=p.state[r];
+                verify::commit(side[r].undo+i,s.ends,p.pos,p.n,p.keep,c.stream);
+                ds::publish_mean(s.taps,c.trial_taps+p.offset*3*hidden,p.pos,p.keep,c.stream);
+            }
+        });
+        pending=0;
+        return committed;
+    }
     int version=1;
     bool direct_rows=false;
     int wide_wait=-1;
@@ -101,7 +159,7 @@ public:
             Side& a=side[r];
             a.state=d.allocate<ds::State>(Max);
             a.index=d.allocate<ds::Index>(Max);
-            a.undo=d.allocate<verify::Undo>(1);
+            a.undo=d.allocate<verify::Undo>(4);
             bind_history(r);
             a.post=d.pinned<ds::Post>(Max);
             a.published=map(a.post);
@@ -153,13 +211,14 @@ public:
         propose(tokens,source);
         return keep(pending);
     }
-    template<class Source>void propose(std::span<const int> tokens,Source& source,bool greedy_only=false){
+    template<class Source>void propose(std::span<const int> tokens,Source& source,bool greedy_only=false,
+                                        std::span<const Segment> pack={}){
         // Sampling and known input appends can consume complete logits.
         // When the host treats denormals as zero, retain its original scan.
         bool compact=greedy_only && !(_mm_getcsr()&_MM_DENORMALS_ZERO_MASK);
         if(trace_cost){cost={};cost.last=std::chrono::steady_clock::now();}
         int n=tokens.size();
-        start=int(run.tokens.size());
+        start=pack.empty()?int(run.tokens.size()):0;
         require(n>0 && n<=Max && !pending && start+n<=flash256::capacity,"invalid trial block");
         for(int token:tokens)require(token>=0 && token<129280,"invalid candidate");
         StepWatch::Token guard(run.watch,start);
@@ -168,8 +227,22 @@ public:
         const bool across=version>=4 && (n==3 || n==5 || n==6 ||
                                         (version>=11 && (n==2 || n==4)));
         const bool inputs=across && version>=5;
-        run.tokens.insert(run.tokens.end(),tokens.begin(),tokens.end());
-        if(run.reader)run.reader->begin(run.tokens,n);
+        if(pack.empty()){
+            run.tokens.insert(run.tokens.end(),tokens.begin(),tokens.end());
+            if(run.reader)run.reader->begin(run.tokens,n);
+        }else{
+            require(pack.size()<=4 && inputs && version==13 && run.reader &&
+                    (run.c[0]->mode&256) && (run.c[1]->mode&256),"packed verifier configuration");
+            std::span<const int> rows[Max];
+            int offset=0;
+            for(auto& p:pack){
+                require(p.offset==offset && p.pos>=0 && p.n>0 && offset+p.n<=n &&
+                        int(p.history.size())==p.pos+p.n && p.pos+p.n<=flash256::capacity,"packed rows");
+                for(int j=0;j<p.n;j++)rows[offset++]=p.history.first(p.pos+j+1);
+            }
+            require(offset==n,"packed row count");
+            run.reader->begin(std::span(rows,n));
+        }
         for(int t=0;t<n;t++){
             int token=tokens[t];
             auto x=side[0].input+t*hidden;
@@ -183,7 +256,11 @@ public:
         }
         run.both([&](int r){
             Card& d=*run.c[r];d.select();auto& a=side[r];
-            verify::save(a.undo,a.ends,start,n,d.stream);
+            if(pack.empty())verify::save(a.undo,a.ends,start,n,d.stream);
+            else for(size_t i=0;i<pack.size();i++){
+                auto& p=pack[i];
+                verify::save(a.undo+i,p.state[r].ends,p.pos,p.n,d.stream);
+            }
             for(int t=0;t<n;t++){
                 d.put(a.state[t].x,a.input+t*hidden,hidden);
                 ds::begin(a.state+t,d.stream);
@@ -201,7 +278,7 @@ public:
         int prepared=-1;
         const bool overlap=version==13 && greedy_only && run.reader && n>=2 && n<=4;
         gram_blocks+=overlap;
-        if(n>=split_min)stagger(n,source);
+        if(n>=split_min && pack.empty())stagger(n,source);
         else for(int l=0;l<layers;l++){
             using Time=std::chrono::steady_clock;
             auto& predicted=forecast[n][l];
@@ -235,7 +312,13 @@ public:
                 if(ready)verify::gram_fetch(a.state,side[1-r].state,n,r,d.stream);
                 else if(split)fetch_grams(r,0,n);
                 if(inputs)verify::first(a.state,n,d.layer[l],d.stream,split);
-                if(version>=8 && inputs && (d.mode&256))
+                if(!pack.empty()){
+                    for(size_t i=0;i<pack.size();i++){
+                        auto& p=pack[i];
+                        auto layer=p.state[r].view(d.layer[l],l);
+                        verify::cache_sequence(a.state+p.offset,a.index+p.offset,a.undo+i,p.pos,p.n,layer,d.stream);
+                    }
+                }else if(version>=8 && inputs && (d.mode&256))
                     verify::cache_sequence(a.state,a.index,a.undo,start,n,d.layer[l],d.stream);
                 else for(int t=0;t<n;t++){
                     auto s=a.state+t;
