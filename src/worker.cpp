@@ -25,10 +25,15 @@ int sample_logits(const float* left,const float* right,int best,float temp,float
     constexpr int n=129280;
     auto value=[&](int i){return i<64640?left[i]:right[i-64640];};
     double high=value(best);
-    std::vector<double> p(n);
+    static thread_local std::vector<double> p(n);
     double z=0;
     for(int i=0;i<n;i++)z+=(p[i]=std::exp((value(i)-high)/temp));
-    std::vector<int> ids(n);
+    if(top_p==1){
+        double u=std::generate_canonical<double,53>(rng)*z;
+        for(int i=0;i<n;i++)if((u-=p[i])<0)return i;
+        return n-1;
+    }
+    static thread_local std::vector<int> ids(n);
     std::iota(ids.begin(),ids.end(),0);
     int end=n;
     if(top_p<1){
@@ -596,6 +601,8 @@ int main(int argc,char** argv)try{
     // A command runs one bounded prefill slice or one verified draft
     // group. The original synchronous protocol remains available.
     auto single_prefix=std::move(prefix);
+    const bool sampled_spec=verifier && verifier->head &&
+        (!std::getenv("REDGUM_SAMPLED_SPEC") || enabled_option("REDGUM_SAMPLED_SPEC"));
     while(std::getline(std::cin,line)){
         if(line=="quality" && std::getenv("DS_EXTRA_CHECKS") && !after_suite){
             source.transfers->commit();
@@ -804,17 +811,23 @@ int main(int argc,char** argv)try{
             first=Clock::now();
         }
         int n=job.length();
-        decode_mode(temp==0,allow_lending && AssistStore::fits(n,max_tokens,prefix && prefix->protects_history()),bridge);
+        const bool speculate=temp==0 || sampled_spec;
+        decode_mode(speculate,allow_lending && AssistStore::fits(n,max_tokens,prefix && prefix->protects_history()),bridge);
         if(streams)fprintf(out,"tokens %d",slot);
         for(;;){
+            bool verified=false;
             if(emitted){
-                if(proposals.queued() || (verifier && temp==0 &&
-                   verifier->attempt(proposals,run,source,job.last,max_tokens-emitted))){
+                auto draw=[&](const float* left,const float* right,int peak){
+                    return sample_logits(left,right,peak,temp,p,rng);
+                };
+                if(proposals.queued() || (verifier && speculate &&
+                   verifier->attempt(proposals,run,source,job.last,max_tokens-emitted,temp>0,draw))){
                     best=proposals.pop();
+                    verified=true;
                 }else best=run.step(job.last,source,true);
                 if(emitted%128==0)source.guard.check();
             }
-            job.last=sample_logits(run.c[0]->logits,run.c[1]->logits,best,temp,p,rng);
+            job.last=verified?best:sample_logits(run.c[0]->logits,run.c[1]->logits,best,temp,p,rng);
             emitted++;
             if(streams){
                 fprintf(out," %d",job.last);

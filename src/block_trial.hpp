@@ -225,11 +225,13 @@ public:
         propose(tokens,source);
         return keep(pending);
     }
-    template<class Source>void propose(std::span<const int> tokens,Source& source,bool greedy_only=false,
-                                        std::span<const Segment> pack={}){
+    template<class Source>void propose(std::span<const int> tokens,Source& source,bool draft_schedule=false,
+                                        std::span<const Segment> pack={},bool sampled_draft=false){
         // Sampling and known input appends can consume complete logits.
         // When the host treats denormals as zero, retain its original scan.
-        bool compact=greedy_only && !(_mm_getcsr()&_MM_DENORMALS_ZERO_MASK);
+        // Sampled drafts use the same scheduling optimisations as greedy
+        // verification, but the host needs each row's complete scores.
+        bool compact=draft_schedule && !sampled_draft && !(_mm_getcsr()&_MM_DENORMALS_ZERO_MASK);
         if(trace_cost){cost={};cost.last=std::chrono::steady_clock::now();}
         int n=tokens.size();
         start=pack.empty()?int(run.tokens.size()):0;
@@ -290,7 +292,7 @@ public:
         // The projection uses only token embeddings and fixed weights.
         // Its result stays in kvtable until the gated layer consumes it.
         int prepared=-1;
-        const bool overlap=version==13 && greedy_only && run.reader && n>=2 && n<=4;
+        const bool overlap=version==13 && draft_schedule && run.reader && n>=2 && n<=4;
         gram_blocks+=overlap;
         if(n>=split_min && pack.empty())stagger(n,source);
         else if(pipeline && n==4 && pack.size()==4)stagger(n,source,pack);
@@ -365,10 +367,10 @@ public:
                 if(inputs)verify::shared(a.state,n,d.layer[l],device_lut(d.hot.get()),d.stream);
                 else for(int t=0;t<n;t++)
                     ds::shared_expert(a.state+t,d.layer[l],device_lut(d.hot.get()),d.stream,d.route_opt);
-                // During greedy verification wake the workers when local
+                // During draft verification wake the workers when local
                 // attention finishes. The existing route completion check
                 // protects the host buffer on every path.
-                if(balance && greedy_only){
+                if(balance && draft_schedule){
                     HIP_OK(hipEventSynchronize(d.announced[0]));
                 }else if(balance && predicted>65){
                     auto when=begin_layer+std::chrono::microseconds(int(predicted)-65);
@@ -399,10 +401,10 @@ public:
                 // After the first move, require six remaining assignments
                 // to send another half over the same upload stream.
                 if(!pack.empty())extra.select(plans,n,assist_min,assist_max,1,heat,second_min);
-                else extra.select(plans,n,greedy_only?4:5,2,1,heat,greedy_only?6:0);
+                else extra.select(plans,n,draft_schedule?4:5,2,1,heat,draft_schedule?6:0);
             }
             int first=hidden;
-            if(partial && greedy_only && balance && version==13 && !extra.jobs && assist_store &&
+            if(partial && draft_schedule && balance && version==13 && !extra.jobs && assist_store &&
                run.cpu[0]->supports_partial() && run.cpu[1]->supports_partial()){
                 int jobs=0;
                 for(int t=0;t<n;t++)jobs+=plans[t].count;

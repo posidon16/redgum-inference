@@ -3,6 +3,7 @@
 #include "suffix.hpp"
 #include "prefix_cache.hpp"
 #include "block_trial.hpp"
+#include "sampled_draft.hpp"
 #ifdef FLASH_SPARK
 #include "spark.hpp"
 #include "draft_policy.hpp"
@@ -79,6 +80,7 @@ public:
     }
     struct Request {
         int ready[6]{},head=0,tail=0;
+        SampledDraft sampling;
         int calls=0,offered=0,accepted=0,skipped=0;
         double elapsed=0,drafting=0;
         int seeded=0,early=0,late=0,swapped=0;
@@ -165,13 +167,17 @@ public:
         }
         return best;
     }
-    bool attempt(Request& q,Runner& run,Dynamic& source,int token,int remaining){
+    // DSpark proposes deterministic tokens. Draw once from each target
+    // distribution reached by the accepted prefix. A mismatch is the next
+    // output itself. Never consume RNG on uncommitted suffix rows.
+    template<class Draw>
+    bool attempt(Request& q,Runner& run,Dynamic& source,int token,int remaining,bool sampled,Draw draw){
         require(!q.queued() && remaining>0,"unexpected verifier step");
 #ifdef FLASH_SPARK
         int cap=5;
         if(head){
             cap=DraftPolicy::budget(int(run.tokens.size()),remaining,short_tail);
-            if(!cap)return false;
+            if(!cap || (sampled && !q.sampling.ready()))return false;
         }else
 #endif
         if(remaining<3)return false;
@@ -190,10 +196,10 @@ public:
 #ifdef FLASH_SPARK
         block.trace_cost=head && trace;
 #endif
-        const bool markers=chat_cache && chat_cache->may_preview();
+        const bool markers=!sampled && chat_cache && chat_cache->may_preview();
         if(markers)count=TurnMarkers::shape(std::span<int>(ids+1,count));
         Placement view{source,int(run.tokens.size())};
-        block.propose(std::span<const int>(ids,count+1),view,true);
+        block.propose(std::span<const int>(ids,count+1),view,true,{},sampled);
         if(markers){
             int extra=TurnMarkers::extra(std::span<const int>(ids+1,count),
                                          std::span<const int>(block.top,count));
@@ -202,7 +208,17 @@ public:
                 chat_cache->preview(view.start,extra);
             }
         }
-        auto d=block.greedy();
+        auto d=[&]{
+            if(!sampled)return block.greedy();
+            auto result=SampledDraft::verify(std::span<const int>(ids+1,count),[&](int k){
+                return draw(block.logits(0,k),block.logits(1,k),block.top[k]);
+            });
+            block.keep(result.accepted+1);
+#ifdef FLASH_SPARK
+            if(head)q.sampling.observe(policy.cost[count],policy.cost[0],result.accepted);
+#endif
+            return decltype(block.greedy()){result.accepted,result.next};
+        }();
         view.publish(run,1+d.accepted);
         q.head=0;q.tail=d.accepted+1;
         std::copy_n(ids+1,d.accepted,q.ready);
