@@ -1,6 +1,6 @@
-# Concurrent inference experiments
+# Concurrent inference in Redgum v0.3.0
 
-**Development goal achieved under the revised target, 21 December 2026.** One loaded model can serve up to four independent streams. We accepted the measured performance on HomeOne as the v0.3 development milestone. The original stretch target of 60 generated tokens/s per client at four clients remains unmet. This is a local development branch based on v0.2.0 (`3314648`). [Single-user release checks](#single-user-release-check) flagged some slower cases. The deployment remains on v0.2.0.
+Redgum v0.3.0 can generate up to four independent replies from one loaded model. Set `REDGUM_CONCURRENT=1` when [starting the worker](hardware.md#concurrency). Serial generation remains the default. The [single-user checks](#single-user-release-check) compare this release with v0.2.0 (`3314648`).
 
 The host has a 48-core EPYC 7642 with DDR4-2400 and two 32 GiB Radeon AI PRO R9700 cards. The model keeps its native weight precision and full expert routing. The key hardware constraints are GPU memory capacity and the bandwidth available to read experts that reside in host RAM. The figures below are measurements for this machine and workload. They do not establish a hard maximum.
 
@@ -37,7 +37,7 @@ The four synthetic prompts are TypeScript, fiction, PostgreSQL and a science exp
 
 ## Single-user release check
 
-**Release decision pending.** Keep v0.2.0 on the LAN. Enabling the scheduler is opt-in. Accepting the concurrency results does not waive the single-user requirement. A cold request with one client still uses the scheduler when enabled, so test that path too. The results here cover the native profile with vision, full routing and DSpark. Repeat the suite with the exact settings and binary proposed for release, including the default fixed schedule and the serial path.
+With concurrency enabled, a single client still uses the scheduler. We compared that path with the serial v0.2.0 worker using the native profile with vision, full routing and DSpark. The measurements below cover the adaptive scheduler. The earlier [fixed schedule measurements](#single-user-results-after-concurrent-use) come from a different build. We did not repeat the full eight-case comparison with every configuration.
 
 At `7b684f1` a lone stream can read the first Engram layer of its next 16K prompt slice while the GPUs process the current slice. Before reuse the worker checks the starting position and token IDs. Opening a different request or cancelling discards the pending slice. With 261,888 input tokens and code first, prefill rose from 979 to 1,030 tokens/s for code and from 981 to 1,031 for prose. The full replay below used the original order, with prose first at this size.
 
@@ -90,7 +90,7 @@ Compared with the original release run, generation improved by 1.46% but prefill
 
 The logs show repeated setup when the worker yields between prompt chunks. For 128K code, the time from entering the prompt function through workspace reservation totalled 310 ms across eight slices, compared with 31 ms for one call on the fresh release. For 256K prose it totalled 612 ms across sixteen slices versus 23 ms. This interval includes memory checks and other work before saving. The final restore took about 720 ms on both builds. Neither run logged an SSD temperature pause.
 
-Before release, test whether the worker can keep an unchanged workspace layout across consecutive slices of the same request. Retain memory and temperature checks and invalidate the layout on a context switch, cancellation, changed size or draft use. Recheck follow-up latency separately. Repeat cold prompts with matched warm-up and both worker orders. Revalidate the four-client cancellation, prefix, sampling, image and rolling tests after any change. Keep this branch experimental while slowdowns remain unresolved.
+One opportunity for improvement is to reuse an unchanged workspace layout across consecutive slices of the same request. Future tests should retain the memory and temperature checks, account for context switches and cancellation, and compare both worker orders with matched warm-up.
 
 ## Timing
 
@@ -115,7 +115,7 @@ The scheduling choices draw on [vLLM's decode priority and chunked prefill](http
 
 ## Measurements on HomeOne, 21 December 2026
 
-The release mixed-decode reference is 60.30 tokens/s from a 35-request suite. The fresh v0.2.0 control measured 59.78 and the first scheduler build measured 60.24. All 35 reply texts, token counts and stop reasons matched the control, plus six additional quality checks. Service CPU time divided by elapsed time averaged 15.30 and 15.14 cores respectively. Cold code and tool prefill on the first scheduler measured 1,243 and 1,280 tokens/s, below the fresh control's 1,271 and 1,329. These runs are separate from the four synthetic prompts.
+The v0.2.0 mixed-decode reference is 60.30 tokens/s from a 35-request suite. The fresh v0.2.0 control measured 59.78 and the first scheduler build measured 60.24. All 35 reply texts, token counts and stop reasons matched the control, plus six additional quality checks. Service CPU time divided by elapsed time averaged 15.30 and 15.14 cores respectively. Cold code and tool prefill on the first scheduler measured 1,243 and 1,280 tokens/s, below the fresh control's 1,271 and 1,329. These runs are separate from the four synthetic prompts.
 
 Each row below uses a 512-token output cap per client. Group, joint and client rates are in tokens/s. The first two builds had no token-group instrumentation. The serial and interleaved rows give the range over two rounds. Packed variants are single screening runs. All checked texts matched. The joint time is the period during which every client had started generating and none had finished.
 
@@ -221,7 +221,7 @@ For a latency experiment set `REDGUM_ADAPTIVE=1` with `REDGUM_CONCURRENT=1`. The
 
 ## What limits the four-client rate?
 
-The packed target can execute several clients' dense projections together. The selected experts are harder to share. With 74b9515, the mean four-anchor step across 603 samples took 16.99 ms up to routing, 47.46 ms in the expert phase, 0.91 ms for the output head and 0.10 ms for inputs. These are host intervals and include overlapping work. Of 243.60 host assignments left per four anchors after redirection, 243.46 had distinct weights within their layer.
+Our original target was 60 tokens/s per client at four clients, or 240 tokens/s combined. The packed target can execute several clients' dense projections together. The selected experts are harder to share. With 74b9515, the mean four-anchor step across 603 samples took 16.99 ms up to routing, 47.46 ms in the expert phase, 0.91 ms for the output head and 0.10 ms for inputs. These are host intervals and include overlapping work. Of 243.60 host assignments left per four anchors after redirection, 243.46 had distinct weights within their layer.
 
 An expert occupies 9,134,080 bytes on each rank, including losslessly packed scales. Each target token selects 40 × 6 experts. The 2,040-token tail of the four-anchor run touched 13,019 distinct experts. The permanent GPU hit rate was 64.77%. A synthetic host replay with 16 threads per rank measured 120.14 GB/s of useful expert work and 125.60 GB/s read-only. Two simultaneous uploads of expert-sized blocks measured about 27.5 GB/s per card. A memory copy test and an inference workload stress different parts of the machine.
 

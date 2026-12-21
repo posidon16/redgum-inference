@@ -1,12 +1,12 @@
 # Will Redgum run on my machine?
 
-Redgum v0.2.0 targets one Linux workstation. The most important checks are **CPU numbering, available memory and which SSD holds the model**. Two cards with enough combined VRAM are only part of the requirement.
+Redgum v0.3.0 targets one Linux workstation. The most important checks are **CPU numbering, available memory and which SSD holds the model**. Two cards with enough combined VRAM are only part of the requirement.
 
 | Component | What we tested | What to check on another machine |
 |---|---|---|
 | GPUs | Two 32 GiB AMD Radeon AI PRO R9700s | Both must be visible to HIP as `gfx1201`. The build targets that architecture. Leave both cards idle. |
 | CPU | One AMD EPYC 7642, 48 cores, SMT on, 96 logical CPUs | The worker targets Zen 2 and pins work to specific CPU IDs. Check the layout below. |
-| Host memory | 256 GB installed | The service peaked at 233.43 GiB during the mixed runs. The worker checks memory and swap growth while loading. |
+| Host memory | 256 GB installed | The v0.2.0 service peaked at 233.43 GiB during the mixed runs. The worker checks memory and swap growth while loading. |
 | Storage | 1 TB NVMe with a readable temperature sensor | Use a local filesystem with sparse files, memory mapping, hard links and direct I/O. Keep the repository and model there. |
 | OS | Ubuntu 24.04.5 LTS, x86-64 | The worker uses Linux affinity, memory policy, direct I/O and AMD device interfaces. |
 
@@ -65,7 +65,7 @@ The model and draft cache use `O_DIRECT`. Reserve at least 7 GiB for the cache u
 
 Multiple editors can submit work to the same adapter. [The adapter](../server/adapter.py) admits four simultaneous POSTs across the supported APIs, including token counting. Additional requests get HTTP 429. Clients should back off and retry. There is no guarantee of first-in, first-out scheduling.
 
-The original [worker frontend](../server/serve.py) serializes generation through the final timing record. On the development branch you can start the experimental scheduler using the same native model and tokenizer environment as the README.
+The [worker frontend](../server/serve.py) defaults to serial generation. To enable concurrent generation in v0.3.0, use the same native model and tokenizer environment as the README and start the worker with
 
 ```sh
 REDGUM_CONCURRENT=1 scripts/serve.sh worker
@@ -75,7 +75,7 @@ The scheduler admits up to four clients, each with its own token history, attent
 
 To test a larger aggregate pool on the native profile, set both `REDGUM_CONCURRENT=1` and `REDGUM_DOUBLE_HISTORY=1` when starting the worker. This adds 800 MiB per GPU and moves 64 experts into host RAM, about 1.09 GiB across both ranks. It retains the same maximum per request. Check host and device memory before trying it. The default pool leaves more headroom.
 
-See [concurrent benchmarks and limitations](concurrency.md), [the original admission checks](../tests/test_concurrency.py) and [scheduler tests](../tests/test_streams.py). The release results in the README use a single active generation.
+See [concurrent benchmarks and limitations](concurrency.md), [the original admission checks](../tests/test_concurrency.py) and [scheduler tests](../tests/test_streams.py). The README reports single and concurrent results separately.
 
 ## Further checks
 

@@ -1,6 +1,6 @@
 # Redgum
 
-Redgum is a local inference engine for [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). **Redgum v0.2.0 preserves the model’s original weight precision.** On two AMD Radeon AI PRO R9700s and an EPYC 7642, it generates **60 tokens/s**, reads code at **1,270 tokens/s** and supports a **256K context**.
+Redgum is a local inference engine for [DeepSeek V4.1 Flash 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214). **Redgum v0.3.0 serves up to four independent conversations from one copy of the model at its original weight precision.** On two AMD Radeon AI PRO R9700s and an EPYC 7642, we measured about **60 tokens/s** for one user and **17 tokens/s each** for four simultaneous replies. The default **256K context** is shared across active requests.
 
 All 15,360 routed experts keep their **MXFP4** weights and scales. The dense projections, shared experts and Engram lookup table keep their **MXFP8** values and scales. The token embeddings and output head stay in **BF16**. Redgum [checks the weights against the original files](docs/native-precision.md#source-recovery-and-verification) and applies no additional weight quantisation.
 
@@ -15,25 +15,39 @@ The main checkpoint takes **473.63 GiB** on disk, down from 641.87 GiB in v0.1.0
 | Memory | 256 GB RAM DDR4 2400 ECC |
 | Storage | 1 TB NVMe SSD for the model, draft and runtime cache |
 
-This is the setup we tested for v0.2.0. CPU placement and SSD temperature monitoring depend on the machine's layout. Check the [hardware guide](docs/hardware.md) before downloading the model.
+We tested v0.3.0 on this system. CPU placement and SSD temperature monitoring depend on the machine's layout. Check the [hardware guide](docs/hardware.md) before downloading the model.
 
 ## Benchmarks
 
-We ran v0.2.0 with image support enabled on the system above, one request at a time. The generation test used 35 different prompts twice, with greedy decoding and prompt reuse disabled.
+### Concurrent generation in v0.3.0
 
-| Workload | Result |
-|---|---:|
-| Generation across 70 replies, 25,914 timed tokens | **60.30 tokens/s** |
-| Processing 9,024 tokens of code, uncached | **1,270 tokens/s** |
-| Processing an 8,229-token tool prompt, uncached | **1,318 tokens/s** |
-| New chat with the system prompt and tools already cached | **180 ms** to first output |
-| Follow-up in the active chat | **207 ms** to first output |
-| Average CPU use during the mixed workload | 15.33 logical cores |
-| Peak service memory during the mixed workload | 233.43 GiB |
+| Active clients | Tokens/s per client | Combined tokens/s |
+|---|---:|---:|
+| 1 | 60.64 | 60.64 |
+| 2 | 27.35 | 54.69 |
+| 3 | 20.31–20.35 | 61.01 |
+| 4 | 17.02–17.05 | 68.10 |
 
-Prompt rates measure how quickly the worker reads input. Generation speed excludes the first token of each reply. Chat times are medians from the local HTTP request to the first visible text or complete tool call. When we varied the warm prompts, the medians were 215 ms for new chats and 250 ms for follow-ups.
+The single-user result covers 35 mixed prompts. With two to four clients, each requested a different 512-token greedy reply. We measured the interval when all clients were generating together. These runs used the optional adaptive scheduler. Four clients each filling a 64K context sustained about **16 tokens/s each**. Long prompts can pause other streams, and a queue with many large prompts can take longer overall than serial execution.
 
-**At 256K context**, Redgum correctly retrieved an answer from 262,136 input tokens with eight positions reserved for output. The first read took 235.67 seconds. Repeating the same request took 215 ms. We haven't measured sustained generation speed at that length.
+See the [concurrency benchmarks](docs/concurrency.md) for scheduling options, sampled generation, time to first token and hardware limits.
+
+### Single-user comparison
+
+We ran the same greedy prompts with image support enabled and prompt reuse disabled. The v0.2.0 reference pools two passes. The v0.3.0 run used one pass with the concurrent scheduler enabled and one client. All 35 replies matched the reference exactly.
+
+| Workload | v0.2.0 | v0.3.0 |
+|---|---:|---:|
+| Mixed generation | 60.30 tokens/s | 60.64 tokens/s |
+| Processing 9,024 tokens of code, uncached | 1,270 tokens/s | 1,269 tokens/s |
+| Processing an 8,229-token tool prompt, uncached | 1,318 tokens/s | 1,318 tokens/s |
+| New chat with the system prompt and tools already cached | 180 ms | 177 ms |
+| Follow-up in the active chat | 207 ms | 214 ms |
+| Average CPU use during the mixed workload | 15.33 logical cores | 15.34 logical cores |
+
+Prompt rates measure how quickly the worker reads input. Generation speed excludes the first token of each reply. Chat times are medians from the local HTTP request to the first visible text or complete tool call. Some long prompts and warm follow-ups were slightly slower. The [release comparison](docs/concurrency.md#what-the-release-check-found) includes a fresh v0.2.0 run and individual timings.
+
+**At 256K context**, v0.3.0 processed 261,888 input tokens and generated 256 more. Code ran at 1,034 prompt tokens/s and 57.05 generated tokens/s. Prose ran at 1,033 and 42.39 respectively. Both answers matched v0.2.0 byte for byte.
 
 [Benchmark results and methodology](docs/native-precision.md#native-precision-benchmarks) · [Long context, image input and client tests](docs/native-precision.md#context-and-client-validation)
 
@@ -48,7 +62,7 @@ A Python server handles the client APIs. A C++20 worker runs the model using CPU
 3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,384 routed experts live on the GPUs and 12,976 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation.
 4. **Generate the reply.** During greedy decoding, [DSpark](src/draft_policy.hpp) can propose up to five tokens ahead. The [main model](src/block_trial.hpp) checks them together and keeps the matching sequence. With a nonzero temperature, the main model samples directly. The server streams text and tool calls back to the client.
 
-The v0.2.0 worker generates one reply at a time. This development branch adds [experimental concurrent inference](docs/concurrency.md) for up to four independent clients sharing one model. Set `REDGUM_CONCURRENT=1` before starting the worker to try it. The adapter accepts four simultaneous POST requests and returns HTTP 429 when all four are busy.
+By default the worker generates one reply at a time. Enable [concurrent inference](docs/hardware.md#concurrency) to let the [scheduler](server/scheduler.py) group work from up to four clients. Each conversation keeps its own attention history, prefix cache and sampling state. The adapter accepts four simultaneous POST requests and returns HTTP 429 when all four are busy.
 
 ## How to build it
 
@@ -80,7 +94,7 @@ After the test passes, the following command downloads about **475 GiB** and bui
 python -u tools/conversion/convert.py all --tools build/conversion --output "$REDGUM_DIR"
 ```
 
-**To finish the v0.2.0 build**, follow the [native migration guide](docs/native-precision.md#reproducing-the-migration) to create `core.rgm`, `dense.rgd` and `engram.rge` in `$REDGUM_DIR/native`. Keeping both checkpoints requires another 474 GiB plus working space. The single-drive option permanently consumes the original checkpoint. We verified migration from an existing RAD and the full draft conversion. A [fresh main RAD conversion](docs/conversion.md) still needs an end-to-end test.
+**To prepare the native checkpoint**, follow the [native migration guide](docs/native-precision.md#reproducing-the-migration) to create `core.rgm`, `dense.rgd` and `engram.rge` in `$REDGUM_DIR/native`. Keeping both checkpoints requires another 474 GiB plus working space. The single-drive option permanently consumes the original checkpoint. We verified migration from an existing RAD and the full draft conversion. A [fresh main RAD conversion](docs/conversion.md) still needs an end-to-end test.
 
 ### Start the server
 
@@ -92,6 +106,8 @@ export REDGUM_MODEL="$REDGUM_DIR/native/core.rgm"
 scripts/serve.sh check
 scripts/serve.sh worker
 ```
+
+For concurrent generation, replace the last command with `REDGUM_CONCURRENT=1 scripts/serve.sh worker`. The default pool fits one 256K, two 128K or four 64K requests, including the reserved output tokens. Existing v0.2.0 native weights work with v0.3.0.
 
 Wait for `HTTP ready`, then start the adapter from the repository root in a second terminal.
 
