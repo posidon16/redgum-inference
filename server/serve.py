@@ -114,9 +114,9 @@ class Worker:
         finally:
             self.reader.close()
             print(f"worker shutdown seconds={time.monotonic()-start:.3f} rc={self.proc.returncode}",flush=True)
-    def generate(self,request,emit,*,reuse=True,images=()):
+    def generate(self,request,emit,*,reuse=True,images=(),pulse=None):
         if self.scheduler:
-            return self.scheduler.generate(request,emit,reuse,images)
+            return self.scheduler.generate(request,emit,reuse,images,pulse)
         ids,limit,temp,p,seed=request
         with self.lock:
             if not reuse:print('clear_prefix',file=self.proc.stdin)
@@ -225,8 +225,14 @@ class Handler(BaseHTTPRequestHandler):
             if s is not None:
                 fragment(s)
                 pending.clear()
+        def pulse():
+            # A comment lets a disconnected SSE client cancel even during
+            # long prefill. The scheduler observes cancellation between chunks.
+            self.wfile.write(b': keep-alive\n\n')
+            self.wfile.flush()
         try:
-            count,reason,timing=self.server.worker.generate(request,emit,images=images,reuse=d.get("cache_prompt",True))
+            count,reason,timing=self.server.worker.generate(request,emit,images=images,
+                reuse=d.get("cache_prompt",True),pulse=pulse if stream else None)
             flush()
             n=len(request[0])
             usage={'prompt_tokens':n,'completion_tokens':count,'total_tokens':n+count}

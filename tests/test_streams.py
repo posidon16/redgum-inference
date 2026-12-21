@@ -191,6 +191,25 @@ class Streams(unittest.TestCase):
         first.count += 1
         self.assertIs(Scheduler._select(owner), second)
 
+    def test_disconnect_before_first_token(self):
+        ipc = Echo()
+        scheduler = Scheduler(ipc, ipc, 262144)
+        self.addCleanup(scheduler.close)
+        scheduler.pulse_seconds = .05
+        def disconnect():
+            raise BrokenPipeError()
+        try:
+            with self.assertRaises(BrokenPipeError):
+                scheduler.generate(([42]*300, 128, 0., 1., 123), self.fail, True, (), disconnect)
+        finally:
+            ipc.release.set()
+        # Fill the next turn to force the pending cancellation through IPC.
+        count, reason, _ = scheduler.generate(([43]*300, 128, 0., 1., 0), lambda _: None, False, ())
+        self.assertEqual((count, reason), (61, "stop"))
+        self.assertIn(("cancel", "0"), ipc.records)
+        self.assertFalse(ipc.steps)
+        self.assertIsNone(scheduler.failure)
+
     def test_overlapping_output_and_cancel(self):
         self.overlap(1)
 

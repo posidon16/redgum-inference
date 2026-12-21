@@ -130,6 +130,8 @@ def batch_policy(text):
 
 
 class Scheduler:
+    pulse_seconds = 5.
+
     def __init__(self, proc, reader, capacity):
         self.batch = int(os.getenv("REDGUM_BATCH_CLIENTS", "4"))
         self.rows = int(os.getenv("REDGUM_BATCH_ROWS", "0"))
@@ -157,7 +159,7 @@ class Scheduler:
             self.wake.notify_all()
         self.thread.join(timeout=5)
 
-    def generate(self, request, emit, reuse, images):
+    def generate(self, request, emit, reuse, images, pulse=None):
         job = Request(request, reuse, images)
         with self.wake:
             if self.shutdown:
@@ -169,10 +171,12 @@ class Scheduler:
         try:
             while True:
                 try:
-                    packet = job.replies.get(timeout=1)
+                    packet = job.replies.get(timeout=self.pulse_seconds)
                 except queue.Empty:
                     if self.shutdown:
                         raise RuntimeError("worker unavailable") from self.failure
+                    if pulse:
+                        pulse()
                     continue
                 with self.wake:
                     self.wake.notify_all()
@@ -197,10 +201,6 @@ class Scheduler:
                     # Decode in bounded groups. Let cold requests consume the
                     # full prompt chunk when no stream needs a decode turn.
                     chunk = 1024 if any(x.count for x in self.live if x is not job) else 16384
-                    if job.extent == self.capacity:
-                        # No other live job can fit. Let the worker reuse
-                        # draft scratch across its internal prefill chunks.
-                        chunk = 262144
                     group = self._batch(job)
                     self.previous = job
                 if len(group) > 1:

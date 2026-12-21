@@ -249,6 +249,9 @@ class Chat(BaseHTTPRequestHandler):
         reason=usage=None
         times={}
         for line in res:
+            if line.startswith(b':') and events:
+                events.write(b': keep-alive\n\n')
+                continue
             if not line.startswith(b'data: '):continue
             if line.strip()==b'data: [DONE]':break
             part=json.loads(line[6:])

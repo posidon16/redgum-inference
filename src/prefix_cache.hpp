@@ -25,7 +25,7 @@ class PrefixCache {
     Runner& run;
     struct Cut {int end; Mark* mark;};
     std::vector<Cut> cuts;
-    int protected_rows=0;
+    int protected_rows=0,protected_from=0;
     std::vector<u16> saved[2];
 
     template<class T>static void copy(Card& c,T* dst,const T* src,size_t n){
@@ -56,18 +56,22 @@ class PrefixCache {
         run.both([&](int r){
             auto& c=*run.c[r];c.select();
             auto& buf=saved[r];
-            if(store)buf.resize(size_t(protected_rows)*1600);
+            require(protected_from>=0 && !(protected_from&1) && protected_rows>protected_from,
+                    "backup range");
+            if(store)buf.resize(size_t(protected_rows-protected_from)*1600);
             size_t at=0;
             for(int i:{2,8,14,20}){
-                int count=protected_rows/(i==20?1:2);
+                int ratio=i==20?1:2;
+                int first=protected_from/ratio;
+                int count=protected_rows/ratio-first;
                 auto transfer=[&](u16* data,size_t n){
                     require(at+n<=buf.size(),"short request history backup");
                     if(store)c.get(buf.data()+at,data,n);
                     else c.put(data,buf.data()+at,n);
                     at+=n;
                 };
-                transfer(c.layer[i].compressed,count*512);
-                transfer(c.layer[i].keys,count*128);
+                transfer(c.layer[i].compressed+first*512,count*512);
+                transfer(c.layer[i].keys+first*128,count*128);
             }
         });
     }
@@ -200,11 +204,21 @@ public:
             common=std::mismatch(history.begin(),history.end(),ids.begin(),ids.end()).first-history.begin();
             hit=std::find_if(marks.data(),marks.data()+marks.size(),[&](auto& m){return m.n==depth;});
             require(hit!=marks.data()+marks.size(),"restore branch depth");
+        }else if(std::getenv("REDGUM_CONCURRENT") && !image_end && hit && anchor>=2048 &&
+                 depth==anchor && length>anchor && length-anchor<=128 &&
+                 int(history.size())>length+12 && int(history.size())-anchor<=4096){
+            // A short side question shares the saved tool prefix. Preserve
+            // all marks and back up only the suffix it might overwrite.
+            // The even anchor is a valid boundary for all four compressors.
+            protected_from=anchor;
+            protected_rows=std::min<int>(length+limit,history.size());
+            protect(true);
+            restore(*hit);
         }else if(length>=2048 && anchor && depth<=anchor && common<=anchor+8)park();
         if(!hit && !image_end && length<2048 && history.size()>=2048 && length+limit<=32768){
             protected_rows=std::min<int>(length+limit,history.size());
             protect(true);
-        }else{
+        }else if(!protected_rows){
             visual_key=key;
             // The first user marker follows the common system and tool
             // instructions. Cut on an even position for compressed pairs.
@@ -274,7 +288,7 @@ public:
         preview_rows=extra;preview_end=end;
     }
     void finish(int prompt){
-        if(protected_rows){protect(false);protected_rows=0;return;}
+        if(protected_rows){protect(false);protected_rows=protected_from=0;return;}
         if(int(run.tokens.size())>prompt)snapshot(-1);
         history=run.tokens;
         saved_rows=preview_rows;
