@@ -64,9 +64,32 @@ template<bool packed=mx::packed> inline void pack_rank(const auto& data,int rank
         pack<mid,packed>(row(data,rank,2,r),dst+2*L::matrix+r*L::down);
 }
 
+// BF16 components with biased exponents 32..214 are integer multiples
+// of 2^-102 and smaller than 2^88. Every scaled product is a multiple
+// of 2^-118. Even 5120 additions and an extra factor 65536 stay finite.
+// Positive powers of two commute with the FP32 rounding of the FMA
+// in this range, including signed zero. Do not use on a short tail.
+inline bool can_scale(const u16* x,int n){
+    auto bad=_mm256_setzero_si256();
+    for(int i=0;i<n;i+=16){
+        auto v=_mm256_loadu_si256((const __m256i*)(x+i));
+        auto mag=_mm256_and_si256(v,_mm256_set1_epi16(0x7fff));
+        auto tiny=_mm256_cmpgt_epi16(_mm256_set1_epi16(32*128),mag);
+        auto nz=_mm256_cmpgt_epi16(mag,_mm256_setzero_si256());
+        auto huge=_mm256_cmpgt_epi16(mag,_mm256_set1_epi16(215*128-1));
+        bad=_mm256_or_si256(bad,_mm256_or_si256(huge,_mm256_and_si256(tiny,nz)));
+    }
+    return _mm256_testz_si256(bad,bad);
+}
+
 template<int K> struct alignas(64) Input{
     float values[((K+1023)/1024)*1024];
+    bool scaled=false;
     void set(const u16* x){
+#if !FLASH_HOST_DOT
+        static_assert(K%16==0);
+        if constexpr(mx::packed)scaled=can_scale(x,K);
+#endif
         for(int b=0;b<K/32;b+=32){
             const int n=std::min(32,K/32-b);
             for(int t=0;t<32;t++){
@@ -88,6 +111,7 @@ inline __m256 exponent(__m128i bytes){
     return _mm256_castsi256_ps(_mm256_blendv_epi8(normal,tiny,_mm256_cmpgt_epi32(_mm256_set1_epi32(2),e)));
 }
 
+template<bool Unit=false>
 inline __m256 four(__m256 acc,__m256i packed,__m256 scale,const float* x){
     auto idx=_mm256_and_si256(packed,_mm256_set1_epi8(15));
     auto high=_mm256_shuffle_epi8(_mm256_broadcastsi128_si256(
@@ -100,7 +124,8 @@ inline __m256 four(__m256 acc,__m256i packed,__m256 scale,const float* x){
                   _mm256_unpacklo_epi16(zero,h),_mm256_unpackhi_epi16(zero,h)};
     #pragma clang loop unroll(full)
     for(int j=0;j<4;j++){
-        auto w=_mm256_mul_ps(scale,_mm256_castsi256_ps(q[j]));
+        auto w=_mm256_castsi256_ps(q[j]);
+        if constexpr(!Unit)w=_mm256_mul_ps(scale,w);
         acc=_mm256_fmadd_ps(w,_mm256_load_ps(x+j*32),acc);
     }
     return acc;
@@ -156,10 +181,47 @@ inline void block32(__m256* a,const u8* p,const float* xbase){
             }
         }
     }
+// Each lane uses one power of two for 32 coefficients. Express the
+// incoming sum in that scale, keep the original 32 FMAs in order and
+// restore the scale only once. The guard in Input covers both operations.
+template<bool First> inline void scaled_tile(__m256* __restrict__ a,const u8* __restrict__ p,
+                                             const float* __restrict__ xbase){
+    __m256 factor[4];
+    #pragma clang loop unroll(full)
+    for(int j=0;j<4;j++){
+        auto scales=_mm_loadl_epi64((const __m128i*)(p+8*(j&1)));
+        if(j>=2)scales=_mm_srli_epi16(scales,4);
+        auto lo=_mm_and_si128(scales,_mm_set1_epi8(15));
+        auto q=_mm256_cvtepu8_epi32(lo);
+        auto e=_mm256_slli_epi32(_mm256_add_epi32(q,_mm256_set1_epi32(111)),23);
+        factor[j]=_mm256_castsi256_ps(e);
+        if constexpr(!First){
+            auto inv=_mm256_castsi256_ps(_mm256_sub_epi32(_mm256_set1_epi32(254<<23),e));
+            a[j]=_mm256_mul_ps(a[j],inv);
+        }
+    }
+    for(int g=0;g<4;g++){
+        #pragma clang loop unroll(full)
+        for(int j=0;j<4;j++){
+            auto v=_mm256_loadu_si256((const __m256i*)(p+mx::Active::scales+128*g+32*j));
+            auto x=xbase+256*g+8*j;
+            a[j]=four<true>(a[j],v,{},x);
+            a[j]=four<true>(a[j],_mm256_srli_epi16(v,4),{},x+128);
+        }
+    }
+    #pragma clang loop unroll(full)
+    for(int j=0;j<4;j++)a[j]=_mm256_mul_ps(a[j],factor[j]);
+}
 template<int K> inline float dot(const u8* p,const Input<K>& in){
     static_assert(K==hidden || K==mid);
     __m256 a[4]={};
-    for(int b=0;b<K/1024;b++,p+=mx::Active::tile)block32(a,p,in.values+1024*b);
+    if(in.scaled){
+        scaled_tile<true>(a,p,in.values);
+        p+=mx::Active::tile;
+        for(int b=1;b<K/1024;b++,p+=mx::Active::tile)scaled_tile<false>(a,p,in.values+1024*b);
+    }else{
+        for(int b=0;b<K/1024;b++,p+=mx::Active::tile)block32(a,p,in.values+1024*b);
+    }
     if constexpr(K==mid){
         auto scale=exponent(_mm_loadu_si32(p));
         for(int g=0;g<4;g++){
@@ -184,9 +246,14 @@ inline void gate_up(const u8* w,const Input<hidden>& x,const float* lut,u16* y,i
 // adjacent rows with one AVX2 accumulation in the two 128-bit halves.
 inline void down_pair(const u8* p,const Input<mid>& in,u16* y){
     __m256 a[4]={},b[4]={};
-    block32(a,p,in.values);
     const int rb=mx::Active::down;
-    block32(b,p+rb,in.values);
+    if(in.scaled){
+        scaled_tile<true>(a,p,in.values);
+        scaled_tile<true>(b,p+rb,in.values);
+    }else{
+        block32(a,p,in.values);
+        block32(b,p+rb,in.values);
+    }
     auto both=_mm256_permute2f128_ps(a[0],b[0],0x20);
     p+=mx::Active::tile;
     auto scales=exponent(_mm_unpacklo_epi32(_mm_loadu_si32(p),_mm_loadu_si32(p+rb)));
