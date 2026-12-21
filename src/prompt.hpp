@@ -118,6 +118,11 @@ struct PromptRunner {
     std::vector<Vector> embeddings;
     std::vector<Engram::Embedding> rows;
     std::unique_ptr<PromptReads> prompt_reads;
+    // Layer 1 of the next slice can reuse the prompt read buffer once
+    // layer 14 has consumed this slice. No reader survives a yield.
+    int ahead_start=-1;
+    std::vector<int> ahead_prefix;
+    void discard_ahead(){ahead_start=-1;ahead_prefix.clear();}
     bool prefetch=false;
     using Clock=std::chrono::steady_clock;
     PromptRunner(Runner& engine,int n,int slots=0):run(engine),capacity(n),embeddings(n),rows(n){
@@ -148,7 +153,8 @@ struct PromptRunner {
         printf("deferred restore_s=%.4f\n",std::chrono::duration<double>(Clock::now()-begin).count());
     }
     template<class Source>int forward(std::span<const int> ids,Source& source,int start=0,
-                      PrefixCache* cache=nullptr,const VisualRows* images=nullptr,bool more=false){
+                      PrefixCache* cache=nullptr,const VisualRows* images=nullptr,bool more=false,
+                      std::span<const int> continuation={}){
         require(ids.size() && ids.size()<=flash256::capacity,"prompt length");
         require(start>=0 && start<int(ids.size()) && start%2==0,"prompt offset");
         if(!start)run.tokens.clear();
@@ -161,13 +167,24 @@ struct PromptRunner {
         for(int id:ids)require(id>=0 && id<129280,"prompt token");
         // Engram addresses depend only on the input IDs. Both devices
         // must finish reading the previous buffer before it is reused.
+        int need=std::min(start+capacity,int(ids.size()));
+        bool ready=prefetch && !images && ahead_start==start &&
+                   int(ahead_prefix.size())>=need &&
+                   std::equal(ids.begin(),ids.begin()+need,ahead_prefix.begin());
+        discard_ahead();
+        bool extend=prefetch && prompt_reads && !images && more &&
+                    continuation.size()>ids.size() && int(ids.size())-start==capacity;
+        if(extend)require(continuation.data()==ids.data() &&
+                          continuation.size()<=flash256::capacity,"read ahead range");
         auto read_rows=[&](int base,int layer){
-            int end=std::min(base+capacity,int(ids.size()));
+            bool next=base==int(ids.size()) && extend;
+            auto inputs=next?continuation:ids;
+            int end=std::min(base+capacity,int(inputs.size()));
             for(int offset=base;offset<end;offset+=1024){
                 source.check();
                 int count=std::min(1024,end-offset);
                 if(prompt_reads){
-                    prompt_reads->fetch(layer,ids,offset,count,rows.data()+offset-base);
+                    prompt_reads->fetch(layer,inputs,offset,count,rows.data()+offset-base);
                     continue;
                 }
                 reference::parallel(count,[&](int t){
@@ -199,7 +216,7 @@ struct PromptRunner {
                 printf("workspace reserved=%zu per_rank save_s=%.4f\n",extra,std::chrono::duration<double>(Clock::now()-begin).count());
             }
         }
-        if(prefetch)lookahead=std::async(std::launch::async,read_rows,start,1);
+        if(prefetch && !ready)lookahead=std::async(std::launch::async,read_rows,start,1);
         for(int base=start;base<int(ids.size());base+=capacity){
             int n=std::min(capacity,int(ids.size())-base);
             if(cache)cache->plan(base,n);
@@ -218,8 +235,10 @@ struct PromptRunner {
                 source.check();
                 bool has=l==1||l==14;
                 if(has){
-                    if(prefetch)lookahead.get();
-                    else read_rows(base,l);
+                    if(prefetch){
+                        if(!ready)lookahead.get();
+                        ready=false;
+                    }else read_rows(base,l);
                 }
                 tick(0);
                 run.both([&](int r){
@@ -229,7 +248,7 @@ struct PromptRunner {
                 });tick(1);
                 if(prefetch && has){
                     int next=l==1?base:base+capacity;
-                    if(next<int(ids.size()))lookahead=std::async(std::launch::async,read_rows,next,l==1?14:1);
+                    if(next<int(ids.size()) || extend)lookahead=std::async(std::launch::async,read_rows,next,l==1?14:1);
                 }
                 run.both([&](int r){part[r]->route(l,part[1-r]->partial,visual);});
                 Groups g(*part[0],*part[1]);
@@ -251,6 +270,12 @@ struct PromptRunner {
         run.both([&](int r){
             auto& c=*run.c[r];c.select();ds::prompt_last(part[r]->p,c.a,c.stream);c.output();
         });
+        if(extend){
+            lookahead.get();
+            ahead_start=int(ids.size());
+            int end=std::min(ahead_start+capacity,int(continuation.size()));
+            ahead_prefix.assign(continuation.begin(),continuation.begin()+end);
+        }
         if(more && part[0]->arena && part[0]->arena->draft && part[0]->arena->extra){
             for(auto& d:part)d->arena->defer();
         }else if(part[0]->arena && part[0]->arena->extra){

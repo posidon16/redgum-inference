@@ -690,12 +690,14 @@ int main(int argc,char** argv)try{
             require(bool(in>>n>>limit>>temperature>>top>>seed) && n>0 && limit>0 && n<=flash256::capacity &&
                     limit<=flash256::capacity-n && temperature>=0 && temperature<=2 && top>0 && top<=1,"IPC request");
             drain();
+            batch.discard_ahead();
             if(streams)streams->admit(slot,base,extent,n,limit,keep!=0);
             temp=temperature;p=top;max_tokens=limit;rng.seed(seed);
             job.ids.resize(n);
         }
         PrefixCache* prefix=streams?streams->bind(slot,opening):single_prefix.get();
         if(cancelling){
+            batch.discard_ahead();
             drain();
             source.transfers->commit();
             streams->release_prefix(job,true);
@@ -778,7 +780,12 @@ int main(int argc,char** argv)try{
 #endif
                 }else if(n>=256){
                     if(start&1){run.step(ids[start],source,false);start++;}
-                    best=batch.forward(ids,grouped,start,prefix,nullptr,n<job.length());
+                    std::span<const int> next;
+                    if(streams && job.length()-n>150 && chunk==batch.capacity &&
+                       std::none_of(std::begin(streams->jobs),std::end(streams->jobs),
+                                    [&](auto& peer){return peer.active && &peer!=&job;}))
+                        next=job.ids;
+                    best=batch.forward(ids,grouped,start,prefix,nullptr,n<job.length(),next);
                 }else for(int i=start;i<n;i++){
                     best=run.step(ids[i],source,i+1==n);
                     if(i%128==127)source.guard.check();
