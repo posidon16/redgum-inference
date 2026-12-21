@@ -13,6 +13,49 @@ The same synthetic screenshot contained two numbers, 427 and 472. The CLI tests 
 | Cline CLI 3.0.77 | Editor protocol | Unverified | The isolated editor session required account authentication before inference |
 | Continue, Cursor, Open WebUI | Depends on client configuration | Untested | Client must support a custom local endpoint and send image parts |
 
+## Generation controls in v0.4.0
+
+The server uses **temperature 1.0, top_p 1.0 and medium thinking** when the client omits those settings. The sampling defaults match the [DeepSeek model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference). A request can override them without restarting the engine. In particular, temperature zero selects greedy decoding and leaves the thinking mode unchanged.
+
+| API | Effort example | Turn thinking off | Reasoning output |
+|---|---|---|---|
+| Chat Completions | `"reasoning_effort": "medium"` | `"reasoning_effort": "none"` | `reasoning_content` on the message or streamed delta |
+| Responses | `"reasoning": {"effort": "medium"}` | `"reasoning": {"effort": "none"}` | A reasoning item with `reasoning_text` content and matching delta events |
+| Messages | `"thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}` | `"thinking": {"type": "disabled"}` | A thinking block and thinking deltas |
+
+Redgum also accepts `thinking.type` set to `enabled` for Messages. The local model uses an effort level. Anthropic-specific thinking token budgets do not set a separate limit and local blocks have an empty signature. Include the returned assistant history when sending a tool result. The adapter keeps reasoning separate from visible text and parses tool calls only in the visible output.
+
+The pinned DeepSeek template maps `minimal` and `low` to 50, `medium`, `high` and `xhigh` to 75, and `max` to 100. These are effort levels, not token counts. Chat Completions accepts an integer from 1 through 100 for finer control, subject to client validation. The template options `chat_template_kwargs.enable_thinking`, `thinking` and `thinking_mode` remain available. A disabled mode or an explicit `none` turns thinking off.
+
+**Output limits include reasoning.** A low limit can end a request before the first visible word. Allow space for both phases, or disable thinking for short deterministic answers. The adapter still defaults to at most 8,192 output tokens when the client omits a limit. The 256K context pool includes input and reserved output. The private raw completions endpoint takes a preformatted prompt and adds no chat template.
+
+To change process defaults, set the following in the environment of both the adapter and the worker before launching them. This example restores greedy chat without thinking.
+
+```bash
+export REDGUM_TEMPERATURE=0
+export REDGUM_REASONING_EFFORT=none
+```
+
+For the normal defaults leave those variables unset. The temperature range is zero or 0.000001 through 2. Use `REDGUM_SAMPLED_SPEC=0` on the worker to compare against direct sampling. Greedy DSpark remains available. A request's `temperature`, `top_p` and `seed` apply independently to each conversation.
+
+### OpenCode overrides
+
+With the OpenCode 1.19.6 provider below, a local request capture showed that the base configuration omitted temperature and effort. To choose the mode in the client, merge these keys into the model entry. This syntax is specific to the tested version. [OpenCode's model configuration](https://opencode.ai/docs/models/#variants) varies by version and provider.
+
+```json
+{
+  "reasoning": true,
+  "temperature": true,
+  "variants": {
+    "fast": {"reasoningEffort": "none"},
+    "standard": {"reasoningEffort": "medium"},
+    "deep": {"reasoningEffort": "max"}
+  }
+}
+```
+
+For example, select `--variant deep` in OpenCode 1.19.6. Its `--thinking` flag controls display. To override the temperature use the agent's `temperature` setting. We confirmed the outgoing request fields with a local test endpoint. Other harnesses may supply their own defaults.
+
 ## OpenCode
 
 Merge this provider with the other providers in your configuration. Select `redgum/deepseek-v4.1-flash-1214`. The input modalities and attachment flag allow the client to send screenshots. This configuration was tested on OpenCode 1.19.6.

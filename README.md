@@ -6,6 +6,8 @@ All 15,360 routed experts keep their **MXFP4** weights and scales. The dense pro
 
 The main checkpoint takes **473.63 GiB** on disk, down from 641.87 GiB in v0.1.0. The two GPUs share the work with the CPU. Redgum keeps frequently used experts in the GPUs’ **64 GiB of combined VRAM**, holds the remaining experts in system RAM and reads rows from the **195.32 GiB** Engram table on NVMe as needed.
 
+**v0.4.0 development branch** · Chat now defaults to temperature 1.0, top_p 1.0 and medium thinking. [Generation controls](docs/clients.md#generation-controls-in-v040) explain how to override them. The benchmark tables below describe v0.3.0.
+
 ### Reference system
 
 | Component | Hardware we used |
@@ -60,7 +62,7 @@ A Python server handles the client APIs. A C++20 worker runs the model using CPU
 1. **Find what changed.** The [API adapter](server/adapter.py) formats the conversation and tools, then sends token IDs to the worker. The [prefix cache](src/prefix_cache.hpp) restores attention state for the matching part of the conversation. This is why a follow-up can start quickly even in a long chat.
 2. **Read the prompt.** The [prompt processor](src/prompt.hpp) handles new input in chunks of up to 16,384 tokens. Recent token sequences determine which rows of DeepSeek's Engram table are needed. [Background readers](src/engram_reads.hpp) fetch those rows from the SSD while other computation continues.
 3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,384 routed experts live on the GPUs and 12,976 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation.
-4. **Generate the reply.** During greedy decoding, [DSpark](src/draft_policy.hpp) can propose up to five tokens ahead. The [main model](src/block_trial.hpp) checks them together and keeps the matching sequence. With a nonzero temperature, the main model samples directly. The server streams text and tool calls back to the client.
+4. **Generate the reply.** During greedy decoding, [DSpark](src/draft_policy.hpp) can propose up to five tokens ahead. The [main model](src/block_trial.hpp) checks them together and keeps the matching sequence. For sampled replies, the worker draws from the main model at each verified position and keeps the matching draft prefix. Simultaneous sampled clients share a target batch. The server streams text and tool calls back to the client.
 
 By default the worker generates one reply at a time. Enable [concurrent inference](docs/hardware.md#concurrency) to let the [scheduler](server/scheduler.py) group work from up to four clients. Each conversation keeps its own attention history, prefix cache and sampling state. The adapter accepts four simultaneous POST requests and returns HTTP 429 when all four are busy.
 
@@ -122,7 +124,7 @@ To test the server from a third terminal, send a short request.
 ```bash
 curl -fsS http://127.0.0.1:18082/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Reply with only OK"}],"temperature":0,"max_tokens":8}'
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Reply with only OK"}],"temperature":0,"reasoning_effort":"none","max_tokens":8}'
 ```
 
 Both services bind to loopback without authentication. Keep the worker's port 18081 private. For remote access, use a protected tunnel or authenticated gateway to the adapter.
