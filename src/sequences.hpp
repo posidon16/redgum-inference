@@ -66,16 +66,17 @@ public:
             }
             size_t avail,total;
             HIP_OK(hipMemGetInfo(&avail,&total));
+            require(avail>(256ull<<20),"concurrent history VRAM margin");
             printf("concurrency rank=%d free=%.1f MiB\n",rank,avail/1048576.);
         }
     }
     // A retained mark is valid only while the corresponding physical rows
     // still belong to the same slot. Invalidate idle overlaps before writing.
-    void admit(int id,int base,int n,int limit,bool reuse){
+    void admit(int id,int base,int extent,int n,int limit,bool reuse){
         require(!jobs[id].active && base>=0 && base%128==0 &&
-                base<=flash256::capacity-n-limit,"bad context reservation");
+                extent>=n+limit && extent%128==0 && extent<=flash256::capacity &&
+                base<=history_capacity()-extent,"bad context reservation");
         auto& s=slot[id];
-        int extent=(n+limit+127)&~127;
         for(int j=0;j<4;j++)if(j!=id){
             auto& b=slot[j];
             if(base<b.base+b.extent && b.base<base+extent){

@@ -22,6 +22,8 @@ class Request:
     slot: int = -1
     base: int = 0
     sent: bool = False
+    retained: int = 0
+    warm: bool = False
     count: int = 0
     remaining: int = 0
     admitted: float = 0.
@@ -30,7 +32,7 @@ class Request:
     @property
     def extent(self):
         n = len(self.params[0])+self.params[1]
-        return (n+ALIGNMENT-1)//ALIGNMENT*ALIGNMENT
+        return max(self.retained, (n+ALIGNMENT-1)//ALIGNMENT*ALIGNMENT)
 
 
 @dataclass
@@ -66,6 +68,16 @@ def reserve(job, active, capacity, hints=None):
     def overlap(base, other):
         return base < other.base+other.extent and other.base < base+job.extent
 
+    def candidates(occupied):
+        # Allow cached conversations to grow without relocating their
+        # neighbours. Try the exact fit next if alignment would block one.
+        ends = sorted(x.base+x.extent for x in occupied)
+        if job.reuse and job.extent >= 2048:
+            yield 0
+            yield from ((x+4095)//4096*4096 for x in ends)
+        yield 0
+        yield from ends
+
     def place(base, slot):
         if base+job.extent > capacity or any(overlap(base, x) for x in active):
             return False
@@ -82,15 +94,21 @@ def reserve(job, active, capacity, hints=None):
         ranked = sorted(((h.score(job), h) for h in hints.values() if h.slot in free),
                         key=lambda pair: -pair[0])
         for score, old in ranked:
-            if score and place(old.base, old.slot):
+            if not score:
+                break
+            # A shorter branch may need to restore an earlier, longer turn.
+            job.retained = old.extent
+            if place(old.base, old.slot):
+                job.warm = score >= 2048 and len(job.params[0])-score <= 150
                 return True
+            job.retained = 0
         # An unrelated chat can use a free gap while retaining warm clients.
         vacant = free - set(hints)
         if vacant:
-            for base in [0] + sorted(x.base+x.extent for x in [*active, *hints.values()]):
+            for base in candidates([*active, *hints.values()]):
                 if not any(overlap(base, h) for h in hints.values()) and place(base, min(vacant)):
                     return True
-    for base in [0] + sorted(x.base+x.extent for x in active):
+    for base in candidates(active):
         if place(base, min(free)):
             return True
     return False
@@ -110,6 +128,7 @@ class Scheduler:
         self.waiting = deque()
         self.live = deque()
         self.hints = {}
+        self.priority_left = WIDTH-1
         self.wake = threading.Condition()
         self.shutdown = False
         self.failure = None
@@ -210,6 +229,17 @@ class Scheduler:
                 if not reserve(job, self.live, self.capacity, self.hints):
                     break
                 self.live.append(self.waiting.popleft())
+            # A burst of small cached turns should not wait for a draft
+            # group from the first arrival. Bound priority even if hints
+            # are stale and the worker has to prefill a larger suffix.
+            if self.priority_left:
+                warm = next((x for x in self.live if x.warm and not x.sent), None)
+                if warm:
+                    self.live.remove(warm)
+                    self.live.append(warm)
+                    self.priority_left -= 1
+                    return warm
+            self.priority_left = WIDTH-1
             for _ in range(len(self.live)):
                 job = self.live[0]
                 self.live.rotate(-1)
@@ -238,7 +268,7 @@ class Scheduler:
             meta = [len(job.images)] if job.images else []
             for pos, img in job.images:
                 meta.extend((pos, img.h, img.w, img.digest))
-            print("begin", slot, job.base, int(job.reuse), chunk, len(ids), limit, temp, top_p,
+            print("begin", slot, job.base, job.extent, int(job.reuse), chunk, len(ids), limit, temp, top_p,
                   seed, *ids, *meta, file=self.writer, flush=True)
         else:
             print("advance", slot, chunk, file=self.writer, flush=True)

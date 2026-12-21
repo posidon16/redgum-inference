@@ -26,6 +26,15 @@ class Allocation(unittest.TestCase):
                 active.append(req)
             self.assertFalse(reserve(job(1), active, 262144))
 
+    def test_larger_pool(self):
+        active = []
+        for i in range(4):
+            req = job(131072)
+            self.assertTrue(reserve(req, active, 524288))
+            self.assertEqual(req.base, i*131072)
+            active.append(req)
+        self.assertFalse(reserve(job(128), active, 524288))
+
     def test_reverse_warm_order(self):
         hints = {i: Hint(i, i*512, 512, [11]*256 + [i]*64) for i in range(4)}
         active = []
@@ -35,6 +44,31 @@ class Allocation(unittest.TestCase):
             self.assertEqual((req.slot, req.base), (i, i*512))
             active.append(req)
         self.assertFalse(hints)
+
+    def test_branch_growth(self):
+        active = []
+        hints = {}
+        for i in range(4):
+            req = Request(([10+i]*7730, 32, 0, 1, i), True, ())
+            self.assertTrue(reserve(req, active, 32768, hints))
+            self.assertEqual(req.base, 8192*i)
+            active.append(req)
+        for req in active:
+            hints[req.slot] = Hint(req.slot, req.base, req.extent, req.params[0])
+        active.clear()
+        for i in [1, 0, 3, 2]:
+            req = Request(([10+i]*7796, 32, 0, 1, i), True, ())
+            self.assertTrue(reserve(req, active, 32768, hints))
+            self.assertEqual((req.base, req.slot), (8192*i, i))
+            self.assertTrue(req.warm)
+            active.append(req)
+        self.assertFalse(hints)
+        # A smaller branch retains the longer conversation.
+        old = active.pop()
+        hints[old.slot] = Hint(old.slot, old.base, old.extent, old.params[0])
+        req = Request((old.params[0][:7700], 32, 0, 1, 2), True, ())
+        self.assertTrue(reserve(req, active, 32768, hints))
+        self.assertEqual(req.extent, old.extent)
 
     def test_retain_and_evict(self):
         hints = {0: Hint(0, 0, 512, [1]*512)}
@@ -98,7 +132,7 @@ class Echo:
             self.first.set()
             if not self.release.wait(4):
                 raise TimeoutError()
-            self.steps[slot] = (int(command[10]), 0)
+            self.steps[slot] = (int(command[11]), 0)
             return f"prefill {slot} 256\n"
         if verb == "cancel":
             del self.steps[slot]

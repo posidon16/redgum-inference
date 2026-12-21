@@ -650,12 +650,12 @@ int main(int argc,char** argv)try{
             fflush(out);
             continue;
         }
-        int slot=0,base=0,keep=1,chunk=flash256::capacity;
+        int slot=0,base=0,extent=0,keep=1,chunk=flash256::capacity;
         std::string op="begin";
         if(streams){
             require(bool(in>>op>>slot) && slot>=0 && slot<4,"stream command");
             require(op=="begin" || op=="advance" || op=="cancel","stream verb");
-            if(op=="begin")require(bool(in>>base>>keep),"stream start");
+            if(op=="begin")require(bool(in>>base>>extent>>keep),"stream start");
             if(op!="cancel")require(bool(in>>chunk) && chunk>=256 &&
                         chunk<=flash256::capacity && chunk%128==0,"prefill slice");
         }
@@ -681,7 +681,7 @@ int main(int argc,char** argv)try{
             require(bool(in>>n>>limit>>temperature>>top>>seed) && n>0 && limit>0 && n<=flash256::capacity &&
                     limit<=flash256::capacity-n && temperature>=0 && temperature<=2 && top>0 && top<=1,"IPC request");
             drain();
-            if(streams)streams->admit(slot,base,n,limit,keep!=0);
+            if(streams)streams->admit(slot,base,extent,n,limit,keep!=0);
             temp=temperature;p=top;max_tokens=limit;rng.seed(seed);
             job.ids.resize(n);
         }

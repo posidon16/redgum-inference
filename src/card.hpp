@@ -59,6 +59,13 @@ struct Arena {
         select();HIP_OK(hipGetLastError());HIP_OK(hipStreamSynchronize(stream));
     }
 };
+// Only the aggregate storage grows. Kernel indices, masks, positions and
+// single-request limits remain bounded by the original 256K geometry.
+inline int history_capacity(){
+    if(std::getenv("REDGUM_CONCURRENT") && std::getenv("REDGUM_DOUBLE_HISTORY"))
+        return 2*flash256::capacity;
+    return flash256::capacity;
+}
 struct Card: Arena {
     const Model& model;
     ds::Layer layer[layers]{};
@@ -285,7 +292,7 @@ struct Card: Arena {
             int rows=l==20?512:1024;
             w.compressor=raw<u16>(p+(l==20?"attn_compressor_kv.weight":"attn_compressor_kvg.weight"),3,rows*hidden);
             w.compress_norm=fp("attn_compressor_norm.weight",512);
-            int n=l==20?flash256::capacity:flash256::capacity/2;
+            int n=history_capacity()/(l==20?1:2);
             w.ik=raw<u16>(p+"indexer.attn_k.weight",3,128*512);
             w.inorm=fp("indexer.k_norm.weight",128);
             w.keys=allocate<u16>(128*n);

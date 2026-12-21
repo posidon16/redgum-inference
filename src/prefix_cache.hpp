@@ -129,7 +129,8 @@ class PrefixCache {
     int preview_rows=0,preview_end=0;
     int saved_rows=0;
     void park(){
-        if(marks.size()<slots || !anchor || int(history.size())-saved_rows<anchor+96 || history.size()>32768)return;
+        int minimum=std::getenv("REDGUM_CONCURRENT")?32:96;
+        if(!anchor || int(history.size())-saved_rows<anchor+minimum || history.size()>32768)return;
         if(Guard::kb("MemAvailable:")*1024<14*GiB+300*1024*1024)return;
         int last=0,prompt=0;
         for(auto& m:marks){
@@ -137,7 +138,7 @@ class PrefixCache {
             if(m.best>=0)prompt=std::max(prompt,m.n);
         }
         if(last<=anchor)return;
-        if(parked.size()==3)parked.erase(parked.begin());
+        if(parked.size()>=(marks.size()<slots?1u:3u))parked.erase(parked.begin());
         auto& b=parked.emplace_back();
         b.ids=history;b.visual_key=visual_key;
         for(auto& m:marks)if(m.n && (m.n==anchor || m.n==last || m.n==last-saved_rows || m.n==prompt))
