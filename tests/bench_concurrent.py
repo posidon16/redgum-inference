@@ -92,6 +92,7 @@ def main():
     ap.add_argument("cases", type=Path)
     ap.add_argument("output", type=Path)
     ap.add_argument("--url", default="http://127.0.0.1:18081/v1")
+    ap.add_argument("--check-reference", action="store_true", help="Require the included v0.2.0 512-token greedy results")
     ap.add_argument("--tokens", type=int, default=512)
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--stagger", type=float, default=0.)
@@ -102,6 +103,10 @@ def main():
     cases = {x["tag"]: x for x in json.loads(args.cases.read_text())}
     if len(args.tags) < max(args.widths):
         ap.error("too few tags for requested clients")
+    if args.tokens <= 1 or args.rounds < 1 or args.stagger < 0:
+        ap.error("invalid token count, rounds or stagger")
+    if args.check_reference and (args.tokens != 512 or any("v02_reference" not in cases[t] for t in args.tags)):
+        ap.error("reference comparison requires tests/concurrent_cases.json and 512 tokens")
     with args.output.open("x") as log, ThreadPoolExecutor(4) as pool:
         for rep in range(args.rounds):
             for width in args.widths:
@@ -112,6 +117,12 @@ def main():
                 metrics = summary(rows)
                 print(json.dumps(dict(rep=rep, metrics=metrics, rows=rows)), file=log, flush=True)
                 print(time.ctime(),rep,metrics,flush=True)
+                if args.check_reference:
+                    for row in rows:
+                        ref = cases[row["tag"]]["v02_reference"]
+                        if (row["completion"] != ref["tokens"] or row["reason"] != ref["reason"]
+                                or row["text_sha256"] != ref["text_sha256"]):
+                            raise RuntimeError(f"serial reference mismatch for {row['tag']}")
 
 
 if __name__ == "__main__":

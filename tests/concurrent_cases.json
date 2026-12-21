@@ -1,0 +1,110 @@
+[
+  {
+    "tag": "general-typescript-768-1",
+    "tokens": 47,
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Develop a TypeScript library for representing amounts in different currencies as integers. Include a parsing routine, a formatting routine, three conversion examples with explicitly fictional rates, and unit tests for edge cases. Explain the type design."
+        }
+      ],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "temperature": 0,
+      "max_tokens": 768,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "input_hash": "595ccbcd49ba0eb42cf838ccc97ba4184abbb7b6909453304a9e806a5337c2e3",
+    "v02_reference": {
+      "tokens": 512,
+      "text_sha256": "2631382c9308504b431ef6bfe5fd0d7910b0a0be6fbd55d5a25882ef38fe7155",
+      "reason": "length"
+    }
+  },
+  {
+    "tag": "general-fiction-768-1",
+    "tokens": 54,
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a 1,200-word comic mystery set during a rehearsal for a travelling puppet theatre in a small town in Tasmania. The only clue at the beginning is an extra ticket with a drawing of a bicycle. Use dialogue and close third-person narration."
+        }
+      ],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "temperature": 0,
+      "max_tokens": 768,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "input_hash": "ebb622c1a7bbeb5ede4a028844f4e68172e4f46ac5f9a5645e982a45ac941f94",
+    "v02_reference": {
+      "tokens": 512,
+      "text_sha256": "4488bd6819b92036b7e42686999228ea2e9a4ba9077374840bf626473cc1af7c",
+      "reason": "length"
+    }
+  },
+  {
+    "tag": "general-sql-768-1",
+    "tokens": 51,
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Build a PostgreSQL data model for a music school with individual and group lessons. Include table definitions, inserts, constraints and indexes, four reporting queries including one with a window function, and a strategy for rescheduling. Explain the design assumptions."
+        }
+      ],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "temperature": 0,
+      "max_tokens": 768,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "input_hash": "226bda5ce80a129f77e7340cea6850bdb21ace6d9722e5ff6f54b30679a5ec0e",
+    "v02_reference": {
+      "tokens": 512,
+      "text_sha256": "b4f28432eddfa3acf0e61585975c1f8a63371d13c4a5c4656f9bf766d5c9d28a",
+      "reason": "length"
+    }
+  },
+  {
+    "tag": "general-explain-768-1",
+    "tokens": 54,
+    "body": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain in plain English how the apparent colours of the sky change from sunset through twilight to a moonlit night. Connect the physics of scattering with human vision. Describe how to observe these changes, and include a short question and answer section about common misconceptions."
+        }
+      ],
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "temperature": 0,
+      "max_tokens": 768,
+      "stream": true,
+      "stream_options": {
+        "include_usage": true
+      }
+    },
+    "input_hash": "f2872d0b0882be38dd6a3edc8db5729aaaedf6b1a59c8bffb32ae49bd23b9503",
+    "v02_reference": {
+      "tokens": 512,
+      "text_sha256": "63e55e38e4f21ac9682e0a0781278d99da0630ba40a186e781cd5c513a600a0c",
+      "reason": "length"
+    }
+  }
+]
