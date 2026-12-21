@@ -40,7 +40,7 @@ public:
         std::mt19937_64 rng;
         ServiceBlock::Request proposals;
         std::chrono::steady_clock::time_point begin{},first{};
-        bool active=false,decoding=false;
+        bool active=false,decoding=false,reusable=false;
         int length()const{return int(ids.size());}
     } jobs[4];
 
@@ -89,6 +89,22 @@ public:
         s.base=base;s.extent=extent;
         jobs[id]=Job{};
         jobs[id].active=true;
+        jobs[id].reusable=reuse;
+    }
+    void release_prefix(Job& job,bool cancelled){
+        // Only a retained prefix can keep an idle range. In particular a
+        // completed no-cache request must not permanently disable scratch
+        // loans above 32K for unrelated clients on lower slots.
+        require(&job==jobs+current && job.active,"unbound stream release");
+        auto& s=slot[current];
+        auto& cache=*s.cache;
+        if(cache.protects_history() || (job.reusable && !cancelled)){
+            cache.finish(job.length());
+            s.extent=std::min(s.extent,cache.device_extent());
+        }else{
+            cache.clear();
+            s.extent=0;
+        }
     }
     // Build a ragged batch. Give every stream an anchor before assigning
     // the remaining verifier budget. Each draft sees only its own history.

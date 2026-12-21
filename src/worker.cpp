@@ -576,7 +576,8 @@ int main(int argc,char** argv)try{
         const auto wait=job.wait;
         double prompt=std::chrono::duration<double>(first-begin).count();
         double decode=std::chrono::duration<double>(Clock::now()-first).count();
-        if(prefix)prefix->finish(n);
+        if(streams)streams->release_prefix(job,false);
+        else if(prefix)prefix->finish(n);
         fprintf(out,"time %.9f %.9f %d\n",prompt,decode,reused);fflush(out);
         printf("moves=%ld wait=%.6f hits=%.2f%%\n",source.transfers->moved-moves,source.transfers->waited-wait,
                100.*source.hits/std::max(1L,source.evaluated));
@@ -697,8 +698,7 @@ int main(int argc,char** argv)try{
         if(cancelling){
             drain();
             source.transfers->commit();
-            if(prefix->protects_history())prefix->finish(job.length());
-            else prefix->clear();
+            streams->release_prefix(job,true);
             job=Sequences::Job{};
             fprintf(out,"cancelled %d\n",slot);fflush(out);
             continue;

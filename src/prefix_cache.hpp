@@ -156,6 +156,14 @@ public:
     bool short_question(int length)const{
         return !protected_rows && anchor>=2048 && length>anchor && length-anchor<=256;
     }
+    // Only live device marks need to keep compressed rows across turns.
+    // Parked host branches are checked against the next reservation before
+    // any transfer. A large unused generation allowance is not a prefix.
+    int device_extent()const{
+        int end=0;
+        for(auto& m:marks)end=std::max(end,m.n);
+        return (end+127)&~127;
+    }
     void restrict_to(int available){
         // Host backups can restore more rows than the caller's new request.
         if(int(history.size())>available)clear();
