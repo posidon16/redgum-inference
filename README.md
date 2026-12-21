@@ -6,7 +6,7 @@ All 15,360 routed experts keep their **MXFP4** weights and scales. The dense pro
 
 The main checkpoint takes **473.63 GiB** on disk, down from 641.87 GiB in v0.1.0. The two GPUs share the work with the CPU. Redgum keeps frequently used experts in the GPUs’ **64 GiB of combined VRAM**, holds the remaining experts in system RAM and reads rows from the **195.32 GiB** Engram table on NVMe as needed.
 
-**v0.4.0 development branch** · Chat now defaults to temperature 1.0, top_p 1.0 and medium thinking. [Generation controls](docs/clients.md#generation-controls-in-v040) explain how to override them. The benchmark tables below describe v0.3.0.
+**v0.4.0 development branch** · Chat now defaults to temperature 1.0, top_p 1.0 and medium thinking. At these settings, [sampled decoding](docs/sampled-reasoning.md) rose from 32.54 to 50.55 tokens/s on three matched prompts. See [generation controls](docs/clients.md#generation-controls-in-v040) for per-request overrides. The benchmark tables below describe v0.3.0.
 
 ### Reference system
 
