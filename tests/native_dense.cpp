@@ -1,5 +1,7 @@
 // Exercise actual gfx1201 paths for original dense weights. No model inputs.
 #include "trunk.h"
+#include "verify_device.hpp"
+#include "mx_layout.h"
 #include "batch.h"
 #include "bf16_head.hpp"
 #include <bit>
@@ -43,6 +45,50 @@ U bf(float x){
     return (v+32767+((v>>16)&1))>>16;
 }
 float fp(U v){return std::bit_cast<float>(unsigned(v)<<16);}
+// Compare grouped dispatch with the original independent expert kernels.
+// Sparse locations catch writes into rows outside the submitted batch.
+void repeated_experts(std::mt19937& rng){
+    Buffers gpu;
+    using M=mx::Active;
+    std::vector<B> weights(6*M::unit);
+    for(auto& v:weights)v=B(rng());
+    // The last four blocks of each down row use unpacked scale bytes.
+    for(int e=0;e<6;e++)for(int i=0;i<5120;i++){
+        auto p=weights.data()+e*M::unit+2*M::matrix+i*M::down+M::tile;
+        for(int j=0;j<4;j++)p[j]=B(112+rng()%16);
+    }
+    auto bank=gpu.copy(weights);
+    std::vector<float> lut(65536);
+    for(int i=0;i<65536;i++){
+        auto g=std::fmin(10.f,fp(U(i)));
+        lut[i]=g/(1.f+std::exp(-g));
+    }
+    auto table=gpu.copy(lut);
+    std::vector<State> initial(batch),ref(batch),test(batch);
+    for(auto& a:initial)for(auto& x:a.work.x)x=bf(float(int(rng()%1025)-512)/2048.f);
+    auto state=gpu.copy(initial);
+    for(int n:{1,2,3,4,6})for(int sparse:{0,1}){
+        verify::Group group{};
+        group.state=state;
+        for(int t=0;t<n;t++)for(int k=0;k<6;k++){
+            if(sparse && (t+2*k)%5>=2)continue;
+            group.loc[group.count]=t*6+k;
+            group.weights[group.count++]=bank+((t+k)%6)*M::unit;
+        }
+        auto bytes=initial.size()*sizeof(State);
+        check(hipMemcpy(state,initial.data(),bytes,hipMemcpyHostToDevice));
+        verify::issue(group,table,nullptr);
+        check(hipMemcpy(ref.data(),state,bytes,hipMemcpyDeviceToHost));
+        for(int limit:{2,3}){
+            check(hipMemcpy(state,initial.data(),bytes,hipMemcpyHostToDevice));
+            verify::repeated(group,table,limit,nullptr);
+            check(hipMemcpy(test.data(),state,bytes,hipMemcpyDeviceToHost));
+            if(std::memcmp(ref.data(),test.data(),bytes))
+                throw std::runtime_error("repeated expert dispatch mismatch");
+        }
+    }
+    puts("PASS grouped MXFP4 experts, sparse and repeated assignments");
+}
 void run(int width,int format,std::mt19937& rng){
     Buffers gpu;
     bool head=format==ds::bf16_matrix || format==ds::bf16_head;
@@ -188,7 +234,10 @@ int main()try{
     for(int k:{1024,1280,4096,5120,6144})run(k,ds::mx8,rng);
     run(5120,ds::bf16_matrix,rng);
     run(5120,ds::bf16_head,rng);
+    verify::specialize(true);
+    for(int k:{1280,4096})run(k,ds::mx8,rng);
     grouped(rng);
+    repeated_experts(rng);
     puts("PASS native MXFP8 prefill, grouped outputs, BF16 head and 1–6 row decode");
     return 0;
 }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}

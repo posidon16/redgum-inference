@@ -1,7 +1,7 @@
 // A wave reads 256 adjacent coefficients. Four lanes share a scale.
 // gfx1201 uses OCP E4M3, including the finite values above 240.
 using NativeVec = U __attribute__((ext_vector_type(8)));
-template<int format> __device__ __forceinline__
+template<int format,bool stream=false> __device__ __forceinline__
 void native_coefficients(Quant w,int row,int col,float (&values)[8]){
     const int i=row*w.width+col;
     if constexpr(format==bf16_matrix){
@@ -33,7 +33,11 @@ void native_coefficients(Quant w,int row,int col,float (&values)[8]){
     }else{
         static_assert(format==mx8);
         uint32_t code[2];
-        __builtin_memcpy(code,w.q+i,8);
+        if constexpr(stream){
+            using Words=uint32_t __attribute__((ext_vector_type(2)));
+            auto packed=__builtin_nontemporal_load(reinterpret_cast<const Words*>(w.q+i));
+            code[0]=packed[0];code[1]=packed[1];
+        }else __builtin_memcpy(code,w.q+i,8);
         const W exp=w.sc[(row>>5)*(w.width>>5)+(col>>5)];
         const float scale=__uint_as_float(exp<<23);
         #pragma unroll
