@@ -127,11 +127,12 @@ public:
 #endif
     using Segment=BlockTrial<6>::Segment;
     Segment capture(int offset,int n){return block.capture(offset,n);}
+    const float* row_logits(int rank,int row){return block.logits(rank,row);}
     void verify_pack(Runner& run,Dynamic& source,std::span<Segment> pack,
-                     std::span<const int> ids,std::span<Request*> pending){
+                     std::span<const int> ids,std::span<Request*> pending,bool full_scores){
         Placement view{source,0};
         block.trace_cost=profile;
-        block.propose(ids,view,true,pack);
+        block.propose(ids,view,!full_scores,pack);
         unsigned committed=block.accept(pack);
         view.publish(run,ids.size(),committed);
         for(size_t i=0;i<pack.size();i++){

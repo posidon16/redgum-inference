@@ -164,6 +164,13 @@ class Echo:
 
 
 class Streams(unittest.TestCase):
+    def test_mixed_batch(self):
+        first, second, third = job(64), job(64), job(64)
+        second.params = ([20], 63, .7, .95, 22)
+        first.count = second.count = third.count = 1
+        owner = SimpleNamespace(live=deque([second, third, first]), batch=4)
+        self.assertEqual(Scheduler._batch(owner, first), [first, second, third])
+
     def test_new_prefills_get_a_turn(self):
         first, second, third = job(32000), job(32000), job(32000)
         first.sent = True

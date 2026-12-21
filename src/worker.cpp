@@ -20,10 +20,10 @@
 #include <iostream>
 using namespace flash;
 using Clock=std::chrono::steady_clock;
-int sample(Runner& run,int best,float temp,float top_p,std::mt19937_64& rng){
+int sample_logits(const float* left,const float* right,int best,float temp,float top_p,std::mt19937_64& rng){
     if(temp==0)return best;
     constexpr int n=129280;
-    auto value=[&](int i){return run.c[i/64640]->logits[i%64640];};
+    auto value=[&](int i){return i<64640?left[i]:right[i-64640];};
     double high=value(best);
     std::vector<double> p(n);
     double z=0;
@@ -638,7 +638,7 @@ int main(int argc,char** argv)try{
             }
             verifier->tune_batch(stagger,first,second,limit);
             source.heat.configure(packed);
-            streams->step(source,std::span(ids,count),budget);
+            streams->step(source,std::span(ids,count),budget,sample_logits);
             source.heat.configure(normal);
             for(int i=0;i<count;i++){
                 int id=ids[i];
@@ -807,7 +807,7 @@ int main(int argc,char** argv)try{
                 }else best=run.step(job.last,source,true);
                 if(emitted%128==0)source.guard.check();
             }
-            job.last=sample(run,best,temp,p,rng);
+            job.last=sample_logits(run.c[0]->logits,run.c[1]->logits,best,temp,p,rng);
             emitted++;
             if(streams){
                 fprintf(out," %d",job.last);

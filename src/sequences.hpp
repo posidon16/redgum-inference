@@ -92,7 +92,8 @@ public:
     }
     // Build a ragged batch. Give every stream an anchor before assigning
     // the remaining verifier budget. Each draft sees only its own history.
-    void step(Dynamic& source,std::span<const int> slots,int budget){
+    template<class Sample> void step(Dynamic& source,std::span<const int> slots,int budget,Sample sample){
+        bool full_scores=false;
         int ids[6]{},used=0;
         ServiceBlock::Segment pack[4];
         ServiceBlock::Request* requests[4];
@@ -104,7 +105,7 @@ public:
             seen|=1u<<id;
             auto& j=jobs[id];
             auto& q=j.proposals;
-            require(j.active && j.decoding && !j.temp && j.emitted>0 && j.emitted<j.limit &&
+            require(j.active && j.decoding && j.emitted>0 && j.emitted<j.limit &&
                     j.last!=1 && !q.queued(),"invalid decode turn");
             bind(id,false);
             requests[i]=&q;
@@ -112,7 +113,8 @@ public:
             int extra=(budget-used-1)/left;
             int n=1;
             ids[used]=j.last;
-            if(extra){
+            if(j.temp)full_scores=true;
+            else if(extra){
                 int cap=std::min(extra,DraftPolicy::budget(run.tokens.size(),j.limit-j.emitted,verifier.short_tail));
                 if(cap)n+=verifier.draft(q,run,source,j.last,ids+used,cap);
             }
@@ -121,8 +123,18 @@ public:
             used+=n;
         }
         verifier.verify_pack(run,source,std::span(pack,slots.size()),std::span(ids,used),
-                             std::span(requests,slots.size()));
+                             std::span(requests,slots.size()),full_scores);
         for(size_t i=0;i<slots.size();i++){
+            auto& j=jobs[slots[i]];
+            // A sampled row commits exactly one known input token. Draw
+            // once from its own full target logits before the block is reused.
+            if(j.temp){
+                auto& q=j.proposals;
+                int row=pack[i].offset;
+                require(q.tail==1 && !q.head && pack[i].n==1,"sampled draft");
+                q.ready[0]=sample(verifier.row_logits(0,row),verifier.row_logits(1,row),
+                                  q.ready[0],j.temp,j.top_p,j.rng);
+            }
             bind(slots[i],false);
             run.tokens.resize(pack[i].pos+pack[i].keep);
         }

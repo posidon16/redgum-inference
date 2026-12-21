@@ -228,11 +228,11 @@ class Scheduler:
 
     def _batch(self, job):
         def eligible(x):
-            return x.count and not x.params[2] and not x.cancel.is_set() and not x.replies.full()
+            return x.count and not x.cancel.is_set() and not x.replies.full()
         group = [job]
         if self.batch > 1 and eligible(job):
-            # Only group adjacent decode turns. A waiting prefill, sampling
-            # request or cancellation keeps its place in the rotation.
+            # Only group adjacent decode turns. A waiting prefill
+            # or cancellation keeps its place in the rotation.
             while len(group) < min(self.batch, len(self.live)) and eligible(self.live[0]):
                 group.append(self.live[0])
                 self.live.rotate(-1)
