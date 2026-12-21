@@ -110,3 +110,47 @@ class Blocks(unittest.TestCase):
         result, _ = self.emit(api.MESSAGES, False)
         self.assertEqual(result["stop_reason"], "max_tokens")
         self.assertEqual([x["type"] for x in result["content"]], ["thinking"])
+
+
+class TokenBoundary(unittest.TestCase):
+    def replay(self, text, reason="stop"):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        ids = adapter.FMT.tok.encode(text, add_special_tokens=False).ids
+
+        def generate(request, emit, **kwargs):
+            for token in ids:
+                emit(token)
+            return len(ids), reason, dict(cache_n=0)
+
+        data = json.dumps(dict(prompt=[1], stream=True, stream_options=dict(include_usage=True),
+                               redgum_reasoning=True)).encode()
+        worker = SimpleNamespace(generate=generate, vision=False)
+        handler = SimpleNamespace(server=SimpleNamespace(worker=worker, fmt=adapter.FMT),
+                                  path="/v1/completions", rfile=BytesIO(data), wfile=BytesIO(),
+                                  headers={"Content-Length": str(len(data))}, respond=Mock(),
+                                  send_response=Mock(), send_header=Mock(), end_headers=Mock())
+        adapter.serve.Handler.do_POST(handler)
+        handler.respond.assert_not_called()
+        sink = SimpleNamespace(path=api.CHAT, measure=False, reply=Mock())
+        handler.wfile.seek(0)
+        adapter.Chat.forward(sink, {}, {"f"}, handler.wfile, None)
+        return sink.reply.call_args.args[1]
+
+    def test_delimiter_and_tools(self):
+        fake_call = adapter.START + '<｜DSML｜ invoke name="f"></｜DSML｜ invoke>' + adapter.END
+        result = self.replay("A😀"+fake_call+"</think>answer")
+        choice, = result["choices"]
+        self.assertEqual(choice["message"], dict(role="assistant", reasoning_content="A😀"+fake_call, content="answer"))
+        self.assertGreater(result["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+        choice, = self.replay("A</think>"+fake_call)["choices"]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "f")
+
+    def test_no_end_delimiter(self):
+        choice, = self.replay("A😀", "length")["choices"]
+        self.assertEqual(choice["message"]["reasoning_content"], "A😀")
+        self.assertEqual(choice["message"]["content"], "")
+        self.assertEqual(choice["finish_reason"], "length")
