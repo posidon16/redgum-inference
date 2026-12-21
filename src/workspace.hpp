@@ -23,6 +23,14 @@ struct Workspace {
         draft=device;mirror=&file;
     }
     size_t used=0,extra=0,written=0,retained=0;
+    // All prompt layouts borrow a prefix of the same immutable draft
+    // expert region. A later, smaller chunk cannot shrink this watermark.
+    size_t deferred=0;
+    void defer(){
+        require(saved && draft && tail==draft,"only draft workspace can be deferred");
+        deferred=std::max(deferred,extra);
+        saved=false;
+    }
     size_t room=std::getenv("DS_DRAFT_RAM")?44*chunk:0;
     void conserve(){
         // No retained data is required for correctness. Return to the
@@ -80,7 +88,7 @@ struct Workspace {
     }
     size_t host_needed()const{
         require(extra<=backup.length,"workspace backup size");
-        return additional_backup_bytes(backup.base,draft?std::min(extra,room+chunk):extra,written);
+        return additional_backup_bytes(backup.base,draft?std::min(std::max(extra,deferred),room+chunk):extra,written);
     }
     void save(){
         if(!extra)return;
@@ -90,6 +98,12 @@ struct Workspace {
         c.sync();saved=true;written=std::max(written,extra);
     }
     void restore(){
+        if(deferred){
+            require(draft && tail==draft,"lost draft workspace");
+            extra=std::max(deferred,saved?extra:size_t{0});
+            deferred=0;
+            saved=true;
+        }
         if(!saved)return;
         c.select();
         bool check=std::getenv("DS_CHECK_RESTORE") || (std::getenv("DS_VERIFY_LOAN") && !verified);

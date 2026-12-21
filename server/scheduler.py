@@ -129,6 +129,7 @@ class Scheduler:
         self.live = deque()
         self.hints = {}
         self.priority_left = WIDTH-1
+        self.previous = None
         self.wake = threading.Condition()
         self.shutdown = False
         self.failure = None
@@ -181,7 +182,12 @@ class Scheduler:
                     # Decode in bounded groups. Let cold requests consume the
                     # full prompt chunk when no stream needs a decode turn.
                     chunk = 1024 if any(x.count for x in self.live if x is not job) else 16384
+                    if job.extent == self.capacity:
+                        # No other live job can fit. Let the worker reuse
+                        # draft scratch across its internal prefill chunks.
+                        chunk = 262144
                     group = self._batch(job)
+                    self.previous = job
                 if len(group) > 1:
                     print("group", len(group), max(len(group), self.rows), *(x.slot for x in group), *self.policy,
                           file=self.writer, flush=True)
@@ -192,6 +198,8 @@ class Scheduler:
                     for x, (finished, packet) in zip(group, replies):
                         if finished:
                             self.live.remove(x)
+                            if self.previous is x:
+                                self.previous = None
                             if packet and x.reuse and len(x.params[0]) >= 256:
                                 self.hints[x.slot] = Hint(x.slot, x.base, x.extent, x.params[0])
                         if packet is not None:
@@ -229,6 +237,12 @@ class Scheduler:
                 if not reserve(job, self.live, self.capacity, self.hints):
                     break
                 self.live.append(self.waiting.popleft())
+            # New requests can arrive during the first long prefill.
+            # Do not give the only previously active client a second
+            # long slice just because it was alone at the last rotation.
+            prev = self.previous
+            if len(self.live)>1 and self.live[0] is prev and not prev.count:
+                self.live.rotate(-1)
             # A burst of small cached turns should not wait for a draft
             # group from the first arrival. Bound priority even if hints
             # are stale and the worker has to prefill a larger suffix.
@@ -240,6 +254,13 @@ class Scheduler:
                     self.priority_left -= 1
                     return warm
             self.priority_left = WIDTH-1
+            # Give an interactive, short answer one chance to finish
+            # before a long prompt monopolises the next turn.
+            if (prev in self.live and prev.count == 1 and prev.params[1] <= 32 and
+                    not prev.replies.full() and any(x.remaining > 256 and not x.count for x in self.live)):
+                self.live.remove(prev)
+                self.live.append(prev)
+                return prev
             for _ in range(len(self.live)):
                 job = self.live[0]
                 self.live.rotate(-1)

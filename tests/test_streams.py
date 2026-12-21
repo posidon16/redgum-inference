@@ -1,4 +1,5 @@
 """CPU-only checks for four-way admission, packet routing and fairness."""
+from collections import deque
 import io
 from pathlib import Path
 import sys
@@ -156,6 +157,33 @@ class Echo:
 
 
 class Streams(unittest.TestCase):
+    def test_new_prefills_get_a_turn(self):
+        first, second, third = job(32000), job(32000), job(32000)
+        first.sent = True
+        first.remaining = 10000
+        self.assertTrue(reserve(first, [], 262144))
+        owner = SimpleNamespace(live=deque([first]), waiting=deque([second, third]),
+                                previous=first, priority_left=3, capacity=262144,
+                                shutdown=False, hints={})
+        self.assertIs(Scheduler._select(owner), second)
+        owner.previous = second
+        second.sent = True
+        self.assertIs(Scheduler._select(owner), third)
+        owner.previous = third
+        third.sent = True
+        self.assertIs(Scheduler._select(owner), first)
+
+    def test_short_response_gets_one_extra_turn(self):
+        first, second = job(16), job(64000)
+        first.sent = True
+        first.count = 1
+        second.remaining = 64000
+        owner = SimpleNamespace(live=deque([second, first]), waiting=deque(),
+                                previous=first, priority_left=3, shutdown=False)
+        self.assertIs(Scheduler._select(owner), first)
+        first.count += 1
+        self.assertIs(Scheduler._select(owner), second)
+
     def test_overlapping_output_and_cancel(self):
         self.overlap(1)
 

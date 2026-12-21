@@ -540,6 +540,9 @@ int main(int argc,char** argv)try{
         run.timing=nullptr;
     };
     auto decode_mode=[&](bool greedy,bool lend,bool bridge){
+        // No code above this boundary consults DSpark routed weights.
+        // This includes cancellation, prompt-only chunks and exact hits.
+        if(streams)batch.restore_draft();
         if(generating && greedy==greedy_mode)return;
         drain();
         generating=true;
@@ -731,7 +734,7 @@ int main(int argc,char** argv)try{
             if(start<n){
                 if(images.end>start){
                     require(!(start&1),"partial vision history");
-                    best=batch.forward(ids,grouped,start,prefix,&images);
+                    best=batch.forward(ids,grouped,start,prefix,&images,n<job.length());
                 }else if(prefix && n-start<=150 && n==job.length()){
                     auto rows=std::span<const int>(ids).subspan(start);
 #ifdef FLASH_CLAMP
@@ -770,7 +773,7 @@ int main(int argc,char** argv)try{
 #endif
                 }else if(n>=256){
                     if(start&1){run.step(ids[start],source,false);start++;}
-                    best=batch.forward(ids,grouped,start,prefix);
+                    best=batch.forward(ids,grouped,start,prefix,nullptr,n<job.length());
                 }else for(int i=start;i<n;i++){
                     best=run.step(ids[i],source,i+1==n);
                     if(i%128==127)source.guard.check();

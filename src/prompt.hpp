@@ -141,7 +141,14 @@ struct PromptRunner {
         }
         ds::prompt_sum(p,c.stream);c.get(d.partial,p.partial,p.n*hidden);
     }
-    template<class Source>int forward(std::span<const int> ids,Source& source,int start=0,PrefixCache* cache=nullptr,const VisualRows* images=nullptr){
+    void restore_draft(){
+        if(!part[0]->arena || !part[0]->arena->deferred)return;
+        auto begin=Clock::now();
+        run.both([&](int r){part[r]->arena->restore();},false);
+        printf("deferred restore_s=%.4f\n",std::chrono::duration<double>(Clock::now()-begin).count());
+    }
+    template<class Source>int forward(std::span<const int> ids,Source& source,int start=0,
+                      PrefixCache* cache=nullptr,const VisualRows* images=nullptr,bool more=false){
         require(ids.size() && ids.size()<=flash256::capacity,"prompt length");
         require(start>=0 && start<int(ids.size()) && start%2==0,"prompt offset");
         if(!start)run.tokens.clear();
@@ -233,7 +240,7 @@ struct PromptRunner {
                 // Only a draft loan leaves all target slots intact. The
                 // original source.after() drains the last layer's moves.
                 if constexpr(requires{source.data.heat;})
-                    if(cache && !start && base+n==int(ids.size()) && cache->short_question(base+n)
+                    if(!more && cache && !start && base+n==int(ids.size()) && cache->short_question(base+n)
                        && part[0]->arena && part[1]->arena && part[0]->arena->draft && part[1]->arena->draft)
                         warm_chat(source.data,l,n,part[0]->choices);
             }
@@ -244,7 +251,9 @@ struct PromptRunner {
         run.both([&](int r){
             auto& c=*run.c[r];c.select();ds::prompt_last(part[r]->p,c.a,c.stream);c.output();
         });
-        if(part[0]->arena && part[0]->arena->extra){
+        if(more && part[0]->arena && part[0]->arena->draft && part[0]->arena->extra){
+            for(auto& d:part)d->arena->defer();
+        }else if(part[0]->arena && part[0]->arena->extra){
             auto t=Clock::now();
             run.both([&](int r){part[r]->arena->restore();},false);
             printf("workspace restore_s=%.4f\n",std::chrono::duration<double>(Clock::now()-t).count());
@@ -253,7 +262,8 @@ struct PromptRunner {
         int best=top_id(run.c[0]->logits,run.c[1]->logits);
         float high=run.c[best/64640]->logits[best%64640];
         double dt=std::chrono::duration<double>(Clock::now()-begin).count();
-        printf("batch n=%zu top=%d logit=%.7g elapsed_s=%.4f input_s=%.2f\n",ids.size(),best,high,dt,ids.size()/dt);
+        printf("batch n=%zu start=%d top=%d logit=%.7g elapsed_s=%.4f input_s=%.2f\n",
+               ids.size(),start,best,high,dt,(ids.size()-start)/dt);
         return best;
     }
 };
