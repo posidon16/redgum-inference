@@ -115,6 +115,26 @@ Each client sent 65,024 tokens of synthetic build logs followed by a different w
 
 When several long prompts approach the end together, the scheduler leaves 256–383 positions of input for each final slice. This avoids switching the rest of the group to many small prompt launches. The earliest first token arrived 46 seconds later. The last arrived 86 seconds sooner. During 32.37 seconds of simultaneous decoding the clients achieved 15.76–15.79 tokens/s each. The largest gap between verified output groups was still 5.80 seconds. These are single runs on repetitive inputs. The rates do not predict throughput for four independent repositories.
 
+### Single-user results after concurrent use
+
+The release and development numbers below each pool two passes of the same 35 greedy tasks, 25,914 timed output tokens and ten timed cold prompts of each type. Timed output excludes the first token of each reply. Redgum's worker and vision preprocessing were loaded. The mixed suite disables prompt reuse. Separate warm measurements use the original fixed and varied tool schemas with the whole context pool reset before each pair. We checked that the first request of each series had no cache hits.
+
+| Metric | v0.2.0 | Concurrent build `1ad5fa0`, one client |
+|---|---:|---:|
+| Mixed decode, tokens/s | 60.30 | 60.62 |
+| Code prefill, tokens/s | 1,270 | 1,263 |
+| Tool prefill, tokens/s | 1,318 | 1,327 |
+| Warm new chat median, 40 turns | 180 ms | 176 ms |
+| Warm follow-up median, 48 turns | 207 ms | 210 ms |
+| Mixed service CPU, logical cores | 15.33 | 15.24 |
+| Physical worker reads, both passes | 19.88 GiB | 23.01 GiB |
+
+All 70 mixed answers, token counts and stop reasons matched the original controls. All 22 code and tool answers including the two untimed prompts matched. All six quality checks passed. The individual decode passes were 60.67 and 60.57 tokens/s. Code prefill was about 0.5% below target. Physical reads depend on the page cache. A small difference between two measurements does not establish a speedup.
+
+The first attempt after four long requests showed a repeatable regression to 59.03 and 58.95 tokens/s. Completed requests with prompt caching disabled kept unused ranges reserved, preventing 76 of the 129 temporary expert slots per GPU from being used. Releasing those ranges and retaining only live checkpoints restored all 129 slots. The no-cache test exercises four simultaneous clients switching caching off and on. There were no stale hits in the corrected build.
+
+With four arrivals 200 ms apart, two runs of the same build delivered 67.32 and 67.71 joint tokens/s using 26.96 CPU cores. All eight replies matched. The four 64K sessions again returned identical text and reached 63.71 joint tokens/s. A repeat of the warm four-client test gave 61 ms for an identical prompt, 599 ms for a follow-up, 431 ms opening a branch and 413 ms on return. All 32 answers passed. The single-user latency targets are met on this sample. Simultaneous follow-ups still need improvement.
+
 ## What limits the four-client rate?
 
 The packed target can execute several clients' dense projections together. The selected experts are harder to share. With 74b9515, the mean four-anchor step across 603 samples took 16.99 ms up to routing, 47.46 ms in the expert phase, 0.91 ms for the output head and 0.10 ms for inputs. These are host intervals and include overlapping work. Of 243.60 host assignments left per four anchors after redirection, 243.46 had distinct weights within their layer.
