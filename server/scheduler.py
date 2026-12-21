@@ -28,6 +28,7 @@ class Request:
     count: int = 0
     remaining: int = 0
     admitted: float = 0.
+    deferred: int = 0
     times: list = field(default_factory=list)
 
     @property
@@ -133,6 +134,8 @@ class Scheduler:
     # Two failed writes can be needed to detect a closed TCP peer.
     # Probe twice within the usual duration of one 16K cold slice.
     pulse_seconds = 2.
+    adaptive = False
+    burst_until = None
 
     def __init__(self, proc, reader, capacity):
         self.batch = int(os.getenv("REDGUM_BATCH_CLIENTS", "4"))
@@ -140,6 +143,7 @@ class Scheduler:
         if not 1 <= self.batch <= WIDTH or not 0 <= self.rows <= 6:
             raise ValueError("invalid batch parameters")
         self.policy = batch_policy(os.getenv("REDGUM_BATCH_POLICY", ""))
+        self.adaptive = os.getenv("REDGUM_ADAPTIVE") == "1"
         self.profiling = os.getenv("REDGUM_PROFILE_TIME") == "1"
         self.writer = proc.stdin
         self.reader = reader
@@ -206,6 +210,9 @@ class Scheduler:
                     chunk = self._chunk(job)
                     group = self._batch(job)
                     self._schedule_next(job, chunk)
+                    measure = self.adaptive and self.burst_left and not job.count
+                    if measure:
+                        started = time.monotonic()
                     self.previous = job
                 if len(group) > 1:
                     print("group", len(group), max(len(group), self.rows), *(x.slot for x in group), *self.policy,
@@ -213,6 +220,14 @@ class Scheduler:
                     replies = [self._reply(x, self._read()) for x in group]
                 else:
                     replies = [self._turn(job, chunk)]
+                if measure:
+                    now = time.monotonic()
+                    if job.count or replies[0][0]:
+                        self.burst_left = 0
+                    else:
+                        # Bound the share by both elapsed time and rounds.
+                        self.burst_until = now + min(1.0, (now-started)*.18)
+                        self.burst_left = 31
                 with self.wake:
                     for x, (finished, packet) in zip(group, replies):
                         if finished:
@@ -232,15 +247,18 @@ class Scheduler:
 
     def _schedule_next(self, job, chunk):
         # Do not feed a long prompt every time the other clients receive
-        # one token. Give existing decoders at most twelve group turns
+        # one token. By default give them at most twelve group turns
         # before the next large slice. Newly arrived warm turns retain
         # their own priority. The burst cannot renew on decode turns.
         if not job.count and not job.warm and job.remaining >= 256:
             self.burst_left = 11 if job.remaining > chunk and any(x.count for x in self.live) else 0
             self._yield_after_prompt()
         elif job.count and self.burst_left:
-            self.burst_left -= 1
-            self._yield_after_prompt()
+            if self.adaptive and self.burst_until is not None and time.monotonic() >= self.burst_until:
+                self.burst_left = 0
+            else:
+                self.burst_left -= 1
+                self._yield_after_prompt()
 
     def _yield_after_prompt(self):
         # A large prompt slice can take seconds. Let existing streams emit
@@ -283,6 +301,25 @@ class Scheduler:
                 self.live.rotate(-1)
         return group
 
+    def _prefer_started(self):
+        # When decoders are active, advance an older long prompt toward
+        # its first token. No prompt at the front can be bypassed more
+        # than four times. Equal cold starts keep their large, fair slices.
+        if not self.live or not any(x.count for x in self.live):
+            return
+        head = self.live[0]
+        if head.count or head.cancel.is_set() or head.remaining <= 4096:
+            return
+        if head.deferred < 4:
+            older = [x for x in self.live if not x.count and x.sent and x.created < head.created
+                     and not x.cancel.is_set() and not x.replies.full()]
+            if older:
+                pick = min(older, key=lambda x: x.created)
+                head.deferred += 1
+                self.live.remove(pick)
+                self.live.appendleft(pick)
+        self.live[0].deferred = 0
+
     def _select(self):
         while not self.shutdown:
             # FIFO admission prevents indefinite starvation of large jobs.
@@ -305,6 +342,9 @@ class Scheduler:
             # are stale and the worker has to prefill a larger suffix.
             if self.priority_left:
                 warm = next((x for x in self.live if x.warm and not x.sent), None)
+                if (not warm and self.adaptive and
+                        any(not x.count and x.remaining > 4096 for x in self.live)):
+                    warm = next((x for x in self.live if not x.sent and x.remaining <= 150), None)
                 if warm:
                     self.live.remove(warm)
                     self.live.append(warm)
@@ -318,6 +358,8 @@ class Scheduler:
                 self.live.remove(prev)
                 self.live.append(prev)
                 return prev
+            if self.adaptive:
+                self._prefer_started()
             for _ in range(len(self.live)):
                 job = self.live[0]
                 self.live.rotate(-1)

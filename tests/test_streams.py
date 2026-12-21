@@ -206,6 +206,38 @@ class Streams(unittest.TestCase):
         self.assertIs(owner.live[0], prompt)
         self.assertEqual(owner.burst_left, 0)
 
+    def test_read_priority_is_bounded(self):
+        first, second, decoder = job(9000), job(9000), job(300)
+        first.remaining = second.remaining = 7000
+        first.sent = decoder.sent = True
+        first.created, second.created = 1., 2.
+        decoder.count = 1
+        owner = Scheduler.__new__(Scheduler)
+        owner.adaptive = True
+        for _ in range(4):
+            owner.live = deque([second, first, decoder])
+            owner._prefer_started()
+            self.assertIs(owner.live[0], first)
+        owner.live = deque([second, first, decoder])
+        owner._prefer_started()
+        self.assertIs(owner.live[0], second)
+        self.assertEqual(second.deferred, 0)
+        owner.live = deque([second, first])
+        owner._prefer_started()
+        self.assertIs(owner.live[0], second)
+
+    def test_expired_burst(self):
+        decoder, prompt = job(64), job(65536)
+        decoder.count = 4
+        owner = Scheduler.__new__(Scheduler)
+        owner.adaptive = True
+        owner.live = deque([prompt, decoder])
+        owner.burst_until = 0.
+        owner.burst_left = 30
+        owner._schedule_next(decoder, 4096)
+        self.assertIs(owner.live[0], prompt)
+        self.assertEqual(owner.burst_left, 0)
+
     def test_mixed_batch(self):
         first, second, third = job(64), job(64), job(64)
         second.params = ([20], 63, .7, .95, 22)
@@ -220,7 +252,7 @@ class Streams(unittest.TestCase):
         self.assertTrue(reserve(first, [], 262144))
         owner = SimpleNamespace(live=deque([first]), waiting=deque([second, third]),
                                 previous=first, priority_left=3, capacity=262144,
-                                shutdown=False, hints={})
+                                shutdown=False, hints={}, adaptive=False)
         self.assertIs(Scheduler._select(owner), second)
         owner.previous = second
         second.sent = True
@@ -235,7 +267,7 @@ class Streams(unittest.TestCase):
         first.count = 1
         second.remaining = 64000
         owner = SimpleNamespace(live=deque([second, first]), waiting=deque(),
-                                previous=first, priority_left=3, shutdown=False)
+                                previous=first, priority_left=3, shutdown=False, adaptive=False)
         self.assertIs(Scheduler._select(owner), first)
         first.count += 1
         self.assertIs(Scheduler._select(owner), second)
