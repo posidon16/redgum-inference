@@ -16,7 +16,6 @@ class Engine {
     float* peaks=nullptr;
     int* indices=nullptr;
     uint64_t generation=0;
-    static constexpr int peak_size=3*spark_gpu::peak_blocks;
     static constexpr size_t per_expert=3*matrix_bytes;
     // Each rank receives a contiguous group of q/o heads, half the
     // shared channels, and the corresponding half of every routed expert.
@@ -72,7 +71,7 @@ class Engine {
             d.path=c.allocate<int>(width);
             d.margin=c.allocate<float>(width);
             margins=c.pinned<float>(width);
-            peaks=c.pinned<float>(peak_size);
+            peaks=c.pinned<float>(width*peak_size);
             result=c.pinned<int>(width);
             embeds=c.pinned<Vector>(2);
             run.embed.copy(noise,embeds[1].data());
@@ -169,11 +168,12 @@ public:
         }
         if(split)run.both([&](int r){run.c[r]->await_peer(*run.c[1-r],1);},false);
     }
-    std::span<const float> first_peaks()const{return {peaks,peak_size};}
+    static constexpr int peak_size=3*spark_gpu::peak_blocks;
+    std::span<const float> peak_rows(int n=1)const{return {peaks,size_t(n)*peak_size};}
     std::array<int,width> propose(int anchor){
-        return propose(anchor,false,[]()->Shortlist*{return nullptr;});
+        return propose(anchor,0,[]()->Shortlist*{return nullptr;});
     }
-    template<class Prepare> std::array<int,width> propose(int anchor,bool read_peaks,Prepare prepare){
+    template<class Prepare> std::array<int,width> propose(int anchor,int peak_count,Prepare prepare){
         int pos=run.tokens.size();
         require(anchor>=0 && anchor<vocab && pos>0 && pos+width<=flash256::capacity,"draft boundary");
         run.embed.copy(anchor,embeds[0].data());
@@ -232,7 +232,9 @@ public:
         run.watch.main.set("draft_readback");
         // Later steps have their own scratch. Queue this small read with
         // the existing path/margin copies, before their one stream sync.
-        if(read_peaks && walk_mode==spark_gpu::peak_walk)c.get(peaks,gpu[0].a[0].raw,peak_size);
+        require(peak_count>=0 && peak_count<=width,"draft reduction count");
+        if(walk_mode==spark_gpu::peak_walk)
+            for(int i=0;i<peak_count;i++)c.get(peaks+i*peak_size,gpu[0].a[i].raw,peak_size);
         c.get(result,gpu[0].path,width);c.get(margins,gpu[0].margin,width);c.sync();
         std::array<int,width> ids;
         std::copy_n(result,width,ids.data());

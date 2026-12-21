@@ -98,7 +98,7 @@ public:
     spark::Engine* head=nullptr;
     bool trace=false,early_moves=false,short_tail=false;
     float threshold=0;
-    DraftPolicy policy;
+    DraftPolicy policy,sampled_policy;
     int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap,
               const DraftGuide* guide=nullptr){
         auto begin=std::chrono::steady_clock::now();
@@ -109,7 +109,8 @@ public:
         require(pos>start,"stale draft state");
         head->seed(start,pos-start);
         bool read_peaks=guide && guide->applicable() && head->walk_mode==spark_gpu::peak_walk;
-        auto path=head->propose(token,read_peaks,[&]()->spark::Shortlist*{
+        int peak_count=read_peaks?(sampled_policy.price?cap:1):0;
+        auto path=head->propose(token,peak_count,[&]()->spark::Shortlist*{
             if(read_peaks && (head->grouped&2) && run.c[0]->lmhead.bits==ds::bf16_head &&
                run.c[1]->lmhead.bits==ds::bf16_head && q.shortlist.prepare(block))return &q.shortlist;
             return nullptr;
@@ -127,9 +128,13 @@ public:
         }
         static_assert(spark::width==5);
         int count=policy.choose(head->margins,threshold,cap);
+        if(read_peaks && sampled_policy.price)
+            count=guide->width(sampled_policy,count,head->margins,threshold,
+                               std::span<const int>(ids+1,cap),head->peak_rows(cap),
+                               spark::Engine::peak_size,spark::vocab);
         // Longer paths condition later guesses on this first token.
         // Leave them intact. Packed clients also keep the original path.
-        if(read_peaks && count==1)ids[1]=guide->guess(ids[1],head->first_peaks(),spark::vocab);
+        if(read_peaks && count==1)ids[1]=guide->guess(ids[1],head->peak_rows(),spark::vocab);
         double draft_time=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
         q.drafting+=draft_time;
         if(!count){

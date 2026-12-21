@@ -205,6 +205,10 @@ int main(int argc,char** argv)try{
             if(auto prices=std::getenv("DS_DRAFT_COSTS")){
                 require(std::getenv("DS_SPARK_WALK") && gap>0,"draft costs need a stopping walk");
                 verifier->policy.configure(prices);
+                if(auto sampled=std::getenv("DS_SAMPLED_DRAFT_COSTS")){
+                    verifier->sampled_policy.configure(sampled);
+                    printf("sampled draft costs=%s\n",sampled);
+                }
                 printf("draft costs=%s\n",prices);
             }
             if(auto w=std::getenv("DS_SPARK_WALK")){
