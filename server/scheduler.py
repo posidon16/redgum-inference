@@ -130,7 +130,9 @@ def batch_policy(text):
 
 
 class Scheduler:
-    pulse_seconds = 5.
+    # Two failed writes can be needed to detect a closed TCP peer.
+    # Probe twice within the usual duration of one 16K cold slice.
+    pulse_seconds = 2.
 
     def __init__(self, proc, reader, capacity):
         self.batch = int(os.getenv("REDGUM_BATCH_CLIENTS", "4"))
@@ -200,7 +202,7 @@ class Scheduler:
                         return
                     # Decode in bounded groups. Let cold requests consume the
                     # full prompt chunk when no stream needs a decode turn.
-                    chunk = 1024 if any(x.count for x in self.live if x is not job) else 16384
+                    chunk = self._chunk(job)
                     group = self._batch(job)
                     self.previous = job
                 if len(group) > 1:
@@ -225,6 +227,19 @@ class Scheduler:
                 self.failure = error
                 self.wake.notify_all()
             raise
+
+    def _chunk(self, job):
+        if any(x.count for x in self.live if x is not job):
+            return 1024
+        # Similar long prompts can finish together. If one starts decoding
+        # now, its peers pay for many small prompt launches and it sees
+        # long gaps. Finish the bulk of each before any final short tail.
+        if (job.sent and 4096 <= job.remaining <= 16384 and
+                any(x is not job and x.sent and
+                    (0 < x.remaining < 384 or abs(x.remaining-job.remaining) <= 1024)
+                    for x in self.live)):
+            return (job.remaining-256)//ALIGNMENT*ALIGNMENT
+        return 16384
 
     def _batch(self, job):
         def eligible(x):

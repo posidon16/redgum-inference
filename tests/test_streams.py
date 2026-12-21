@@ -164,6 +164,19 @@ class Echo:
 
 
 class Streams(unittest.TestCase):
+    def test_long_prompts_finish_together(self):
+        a, b = job(65536), job(65536)
+        owner = SimpleNamespace(live=[a, b])
+        a.sent = b.sent = True
+        a.remaining, b.remaining = 15872, 15873
+        self.assertEqual(Scheduler._chunk(owner, a), 15616)
+        a.remaining = 256
+        self.assertEqual(Scheduler._chunk(owner, b), 15616)
+        a.count = 1
+        self.assertEqual(Scheduler._chunk(owner, b), 1024)
+        owner.live = [b]
+        self.assertEqual(Scheduler._chunk(owner, b), 16384)
+
     def test_mixed_batch(self):
         first, second, third = job(64), job(64), job(64)
         second.params = ([20], 63, .7, .95, 22)
