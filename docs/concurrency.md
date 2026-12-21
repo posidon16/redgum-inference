@@ -4,15 +4,17 @@ This is development work on top of v0.2.0 (`3314648`). The four-client target is
 
 ## Reproducing the comparison
 
-Use one loopback worker at a time, with the native profile, 28 host workers and 2,384 permanent GPU expert slots. Keep the same user, machine, cooling and power settings. Turn on the experimental scheduler with `REDGUM_CONCURRENT=1`. Leave that variable unset for the original protocol. Set `REDGUM_BATCH_CLIENTS=4` and `REDGUM_BATCH_ROWS=6` for combined speculative batches. A row budget of zero uses only already-issued target tokens when more than one client shares the verifier. Single-client greedy requests retain the usual DSpark path. Sampling retains the single-row target path and a per-request random generator.
+Use one loopback worker at a time, with the native profile, 28 host workers and 2,384 permanent GPU expert slots. Keep the same user, machine, cooling and power settings. Turn on the experimental scheduler with `REDGUM_CONCURRENT=1`. Leave that variable unset for the original protocol. The scheduler defaults to four clients and target-only batches when multiple greedy clients are active. Set `REDGUM_BATCH_ROWS=6` for combined speculative batches or `REDGUM_BATCH_CLIENTS=1` for interleaving. A row budget of zero uses only already-issued target tokens when more than one client shares the verifier. Single-client greedy requests retain the usual DSpark path. Sampling retains the single-row target path and a per-request random generator.
 
 For a local benchmark only, set `REDGUM_PROFILE_TIME=1` before starting the concurrent worker to expose monotonic timestamps of verified output groups. Leave it unset on a public-facing endpoint. Run the following with the worker listening on loopback.
 
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tests/bench_concurrent.py tests/concurrent_cases.json results.jsonl --check-reference
+python3 -B tests/bench_continuous.py tests/concurrent_cases.json rolling.jsonl --cycles 3
 python3 -B tests/check_isolation.py
 python3 -B tests/bench_sessions.py warm.jsonl
+python3 -B tests/vision_concurrent.py
 python3 -B tests/bench_budget.py "$REDGUM_TOKENIZER" budget.json --width 4 --extent 65536
 ```
 

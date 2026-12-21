@@ -626,6 +626,11 @@ int main(int argc,char** argv)try{
             normal.min_gain=4.15f;
             auto packed=normal;
             int stagger=0,first=4,second=6,limit=2;
+            if(count==4 && budget==4){
+                // Pair two clients' CPU work with the others' attention.
+                // A longer popularity window reduces placement churn.
+                stagger=1;first=6;second=9;packed.decay=.995f;
+            }
             if(in>>stagger){
                 require(bool(in>>first>>second>>limit>>packed.decay>>packed.min_gain) &&
                         (stagger==0 || stagger==1) && packed.decay>=.9f && packed.decay<1.f &&

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-from scheduler import Hint, Request, Scheduler, reserve
+from scheduler import Hint, Request, Scheduler, reserve, batch_policy
 
 
 def job(n):
@@ -17,6 +17,13 @@ def job(n):
 
 
 class Allocation(unittest.TestCase):
+    def test_batch_policy(self):
+        self.assertEqual(batch_policy(""), [])
+        self.assertEqual(batch_policy("1 6 9 2 0.995 4.15"), [1, 6, 9, 2, .995, 4.15])
+        for invalid in ["1 6 9 2", "x", "2 6 9 2 0.995 4.15", "0 4 6 2 nan 2", "1 6 9 2 0.995 inf"]:
+            with self.assertRaises(ValueError):
+                batch_policy(invalid)
+
     def test_boundaries(self):
         for n in (1, 2, 4):
             active = []

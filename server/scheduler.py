@@ -1,6 +1,7 @@
 """Single writer for the worker protocol. HTTP clients never own a GPU turn."""
 from collections import deque
 from dataclasses import dataclass, field
+import math
 import os
 import queue
 import threading
@@ -114,13 +115,27 @@ def reserve(job, active, capacity, hints=None):
     return False
 
 
+def batch_policy(text):
+    fields = text.split()
+    if not fields:
+        return []
+    if len(fields) != 6:
+        raise ValueError("expected six batch settings")
+    pipeline, first, second, limit = map(int, fields[:4])
+    decay, gain = map(float, fields[4:])
+    if (pipeline not in (0, 1) or not 0 <= first <= 36 or not 0 <= second <= 36 or not 0 <= limit <= 2
+            or not .9 <= decay <= .999999 or not 0 <= gain <= 100 or not math.isfinite(gain)):
+        raise ValueError("invalid batch settings")
+    return [pipeline, first, second, limit, decay, gain]
+
+
 class Scheduler:
     def __init__(self, proc, reader, capacity):
-        self.batch = int(os.getenv("REDGUM_BATCH_CLIENTS", "1"))
-        self.rows = int(os.getenv("REDGUM_BATCH_ROWS", "6"))
+        self.batch = int(os.getenv("REDGUM_BATCH_CLIENTS", "4"))
+        self.rows = int(os.getenv("REDGUM_BATCH_ROWS", "0"))
         if not 1 <= self.batch <= WIDTH or not 0 <= self.rows <= 6:
             raise ValueError("invalid batch parameters")
-        self.policy = os.getenv("REDGUM_BATCH_POLICY", "").split()
+        self.policy = batch_policy(os.getenv("REDGUM_BATCH_POLICY", ""))
         self.profiling = os.getenv("REDGUM_PROFILE_TIME") == "1"
         self.writer = proc.stdin
         self.reader = reader
