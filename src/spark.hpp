@@ -3,15 +3,19 @@
 #include "spark_pack.hpp"
 #include "draft_mirror.hpp"
 #include "spark_gpu.h"
+#include "draft_shortlist.hpp"
 #include "resident.hpp"
 #include "verify_device.hpp"
 
 namespace flash::spark {
+using Shortlist=DraftShortlist<spark_gpu::draft_rows>;
 class Engine {
     Runner& run;
     Vector* embeds=nullptr;
     int* result=nullptr;
     float* peaks=nullptr;
+    int* indices=nullptr;
+    uint64_t generation=0;
     static constexpr int peak_size=3*spark_gpu::peak_blocks;
     static constexpr size_t per_expert=3*matrix_bytes;
     // Each rank receives a contiguous group of q/o heads, half the
@@ -50,6 +54,8 @@ class Engine {
         c.taps=c.allocate<u16>(window*3*hidden);
         c.trial_taps=c.allocate<u16>(6*3*hidden);
         d.a=c.allocate<ds::State>(width);
+        d.indices=c.allocate<int>(2*spark_gpu::draft_rows);
+        if(!r)indices=c.pinned<int>(2*spark_gpu::draft_rows);
         // Keep each rank's partial projection alive while its peer reads it.
         d.context=c.allocate<u16>(6*hidden);
         if(spark_gpu::packed_projection())d.partial=c.allocate<u16>(6*hidden/2);
@@ -164,7 +170,10 @@ public:
         if(split)run.both([&](int r){run.c[r]->await_peer(*run.c[1-r],1);},false);
     }
     std::span<const float> first_peaks()const{return {peaks,peak_size};}
-    std::array<int,width> propose(int anchor,bool read_peaks=false){
+    std::array<int,width> propose(int anchor){
+        return propose(anchor,false,[]()->Shortlist*{return nullptr;});
+    }
+    template<class Prepare> std::array<int,width> propose(int anchor,bool read_peaks,Prepare prepare){
         int pos=run.tokens.size();
         require(anchor>=0 && anchor<vocab && pos>0 && pos+width<=flash256::capacity,"draft boundary");
         run.embed.copy(anchor,embeds[0].data());
@@ -200,18 +209,25 @@ public:
                 c.announce(1);
             },false);
         }
+        // The GPU is busy with the draft trunk. Use the host to update
+        // this request's proposal list before scheduling its output head.
+        auto* list=prepare();
+        bool send=list && list->stage(indices,generation);
         run.watch.main.set("draft_head");
         run.both([&](int r){
             auto& c=*run.c[r];c.select();
             c.await_peer(*run.c[1-r],1);
             join_stage(r,c.stream);
-            verify::parallel_head(gpu[r].a,width,gpu[r].outnorm,c.lmhead,c.stream);
+            if(send)c.put(gpu[r].indices,indices,2*spark_gpu::draft_rows);
+            if(list)spark_gpu::indexed_head(gpu[r],c.lmhead,r,c.stream);
+            else verify::parallel_head(gpu[r].a,width,gpu[r].outnorm,c.lmhead,c.stream);
             c.announce(0);
         },false);
         auto& c=*run.c[0];c.select();
         c.await_peer(*run.c[1],0);
         run.watch.main.set("draft_walk");
-        if(walk_mode)spark_gpu::test_walk(gpu[0],gpu[1].a,anchor,c.stream,walk_mode,walk_threshold);
+        if(list)spark_gpu::indexed_walk(gpu[0],gpu[1].a,anchor,c.stream,walk_threshold);
+        else if(walk_mode)spark_gpu::test_walk(gpu[0],gpu[1].a,anchor,c.stream,walk_mode,walk_threshold);
         else spark_gpu::walk(gpu[0],gpu[1].a,anchor,c.stream);
         run.watch.main.set("draft_readback");
         // Later steps have their own scratch. Queue this small read with

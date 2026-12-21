@@ -1,6 +1,9 @@
 // Optional full-head test, run on each rank with its matching row band.
 // Measures projection kernels only. All 64,640 scores must be bit identical.
 #include "trunk.h"
+#include "spark_gpu.h"
+#include <numeric>
+#include <cmath>
 #include "bf16_head.hpp"
 #include "native_dense.hpp"
 #include <algorithm>
@@ -10,6 +13,7 @@
 #include <stdexcept>
 #include <vector>
 namespace verify {
+void parallel_head(ds::State*,int,const float*,const ds::Quant&,ds::Stream);
 void parallel_linear(ds::State*,int,const ds::Quant*,unsigned,unsigned,ds::Stream,int,bool);
 }
 namespace {
@@ -27,6 +31,80 @@ struct Memory {
         return static_cast<T*>(p);
     }
 };
+}
+// Compare the DSpark projection against a full uncompressed head on the
+// same inputs. Also compare the indexed walk with a masked full walk.
+void check_shortlist(Memory& gpu,int rank,ds::State* a,ds::Quant* q){
+    using namespace spark_gpu;
+    constexpr int batch=5,half=64640;
+    std::mt19937 rng(419+rank);
+    std::vector<int> ids(2*half);
+    std::iota(ids.begin(),ids.end(),0);
+    for(int r=0;r<2;r++){
+        auto start=ids.begin()+r*half;
+        std::shuffle(start,start+half,rng);
+        std::sort(start,start+draft_rows);
+    }
+    std::copy(ids.begin()+half,ids.begin()+half+draft_rows,ids.begin()+draft_rows);
+    std::vector<State> states(batch),ref(batch);
+    std::vector<float> norm(5120,1);
+    for(auto& st:states){
+        st.pre[0]=1;
+        for(auto& x:st.h[0])x=0x3e00|(rng()&0x80ff);
+    }
+    Device d{};
+    d.a=a;d.outnorm=gpu.copy(norm.data(),norm.size());
+    d.indices=gpu.copy(ids.data(),2*draft_rows);
+    size_t size=batch*sizeof(State);
+    ok(hipMemcpy(a,states.data(),size,hipMemcpyHostToDevice));
+    verify::parallel_head(a,batch,d.outnorm,q[0],nullptr);
+    ok(hipMemcpy(ref.data(),a,size,hipMemcpyDeviceToHost));
+    ok(hipMemcpy(a,states.data(),size,hipMemcpyHostToDevice));
+    indexed_head(d,q[1],rank,nullptr);
+    ok(hipMemcpy(states.data(),a,size,hipMemcpyDeviceToHost));
+    for(int t=0;t<batch;t++)for(int i=0;i<draft_rows;i++){
+        int row=ids[rank*draft_rows+i]-rank*half;
+        if(std::memcmp(&states[t].logits[i],&ref[t].logits[row],sizeof(float)))
+            throw std::runtime_error("indexed draft projection mismatch");
+    }
+
+    std::vector<U> markov(2*half*256);
+    std::vector<float> scores(2*half*batch);
+    std::array<int,batch> path[2]{};
+    std::array<float,batch> gap[2]{};
+    d.path=gpu.copy(path[0].data(),batch);d.margin=gpu.copy(gap[0].data(),batch);
+    d.scores=gpu.copy(scores.data(),scores.size());
+    auto peer=gpu.copy(states.data(),batch);
+    U* transitions=gpu.copy(markov.data(),markov.size());
+    d.prev=d.next=transitions;
+    for(int mode=0;mode<3;mode++){
+        // Force ties, exercise the early exit, then follow the complete
+        // five-step chain with a different Markov row at every position.
+        if(mode==2)for(auto& v:markov)v=0x3d00|(rng()&0x80ff);
+        if(mode==2)ok(hipMemcpy(transitions,markov.data(),markov.size()*sizeof(U),hipMemcpyHostToDevice));
+        float threshold=mode==1?1.f:0.f;
+        for(auto& v:scores)v=mode==2?float(rng()%10000)/1000:0;
+        for(int indexed=0;indexed<2;indexed++){
+            for(int r=0;r<2;r++){
+                for(int t=0;t<batch;t++){
+                    auto out=states[t].logits;
+                    std::fill_n(out,half,-INFINITY);
+                    for(int i=0;i<draft_rows;i++){
+                        int row=ids[r*draft_rows+i]-r*half;
+                        out[indexed?i:row]=scores[(t*2+r)*half+row];
+                    }
+                }
+                ok(hipMemcpy(r?peer:a,states.data(),size,hipMemcpyHostToDevice));
+            }
+            if(indexed)indexed_walk(d,peer,95,nullptr,threshold);
+            else test_walk(d,peer,95,nullptr,peak_walk,threshold);
+            ok(hipMemcpy(path[indexed].data(),d.path,batch*sizeof(int),hipMemcpyDeviceToHost));
+            ok(hipMemcpy(gap[indexed].data(),d.margin,batch*sizeof(float),hipMemcpyDeviceToHost));
+        }
+        if(path[0]!=path[1] || gap[0]!=gap[1] || (mode<2 && path[0][0]!=ids.front()))
+            throw std::runtime_error("indexed draft walk mismatch");
+    }
+    printf("rank=%d indexed scores=%d tied, stopped and full walks exact\n",rank,batch*draft_rows);
 }
 int main(int argc,char** argv)try{
     if(argc!=3)return 2;
@@ -84,6 +162,7 @@ int main(int argc,char** argv)try{
         printf("rank=%d width=%d original_us=%.2f packed_us=%.2f exact_scores=%zu\n",
                rank,width,times[0][4],times[1][4],width*n);
     }
+    check_shortlist(gpu,rank,a,q);
     ok(hipEventDestroy(start));ok(hipEventDestroy(end));
     return 0;
 }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}

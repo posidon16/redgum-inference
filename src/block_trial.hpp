@@ -196,6 +196,7 @@ public:
             a.published_peaks=map(a.peaks);
         }
     }
+    uint64_t score_epoch=0;
     const float* logits(int r,int t){return side[r].scores+64640*t;}
     static_assert(Max>=1 && Max<=verify::width);
     int start=0,pending=0,top[Max]{};
@@ -236,6 +237,7 @@ public:
     }
     template<class Source>void propose(std::span<const int> tokens,Source& source,bool draft_schedule=false,
                                         std::span<const Segment> pack={},bool sampled_draft=false){
+        ++score_epoch;
         // Sampling and known input appends can consume complete logits.
         // When the host treats denormals as zero, retain its original scan.
         // Sampled drafts use the same scheduling optimisations as greedy

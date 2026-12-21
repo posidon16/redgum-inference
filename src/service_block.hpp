@@ -85,6 +85,9 @@ public:
     struct Request {
         int ready[6]{},head=0,tail=0;
         SampledDraft sampling;
+#ifdef FLASH_SPARK
+        spark::Shortlist shortlist;
+#endif
         int calls=0,offered=0,accepted=0,skipped=0;
         double elapsed=0,drafting=0;
         int seeded=0,early=0,late=0,swapped=0;
@@ -106,7 +109,11 @@ public:
         require(pos>start,"stale draft state");
         head->seed(start,pos-start);
         bool read_peaks=guide && guide->applicable() && head->walk_mode==spark_gpu::peak_walk;
-        auto path=head->propose(token,read_peaks);
+        auto path=head->propose(token,read_peaks,[&]()->spark::Shortlist*{
+            if(read_peaks && (head->grouped&2) && run.c[0]->lmhead.bits==ds::bf16_head &&
+               run.c[1]->lmhead.bits==ds::bf16_head && q.shortlist.prepare(block))return &q.shortlist;
+            return nullptr;
+        });
         std::copy_n(path.begin(),cap,ids+1);
         q.seeded=pos;
         // The draft uses its own expert slots. At this boundary
@@ -225,7 +232,10 @@ public:
             });
             block.keep(result.accepted+1);
 #ifdef FLASH_SPARK
-            if(head)q.sampling.observe(policy.cost[count],policy.cost[0],result.accepted);
+            if(head){
+                q.sampling.observe(policy.cost[count],policy.cost[0],result.accepted);
+                if(guide.applicable())q.shortlist.record(block.score_epoch,result.accepted+1);
+            }
 #endif
             return decltype(block.greedy()){result.accepted,result.next};
         }();
