@@ -182,7 +182,7 @@ void test_walk(Device d,const State* peer,int anchor,Stream s,int variant,float 
             }
             break;
         case 3:walk_grouped<true,false>(d,peer,anchor,s,0.f);break;
-        case 5:select_path<256,128>(d,peer,anchor,s,threshold);break;
+        case peak_walk:select_path<peak_blocks,128>(d,peer,anchor,s,threshold);break;
         case 7:walk_grouped<true,true>(d,peer,anchor,s,threshold);break;
         default:throw std::runtime_error("draft walk variant");
     }

@@ -6,6 +6,8 @@ using ds::U;
 using ds::B;
 using ds::Stream;
 using ds::State;
+// The host can read the first pass of this particular top-two reduction.
+inline constexpr int peak_walk=5, peak_blocks=256;
 struct Stage {
     ds::Link attn,ffn;
     const U *qa,*qb,*kv,*oa,*ob,*gu,*down;

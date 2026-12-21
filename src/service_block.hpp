@@ -4,6 +4,7 @@
 #include "prefix_cache.hpp"
 #include "block_trial.hpp"
 #include "sampled_draft.hpp"
+#include "draft_guide.hpp"
 #ifdef FLASH_SPARK
 #include "spark.hpp"
 #include "draft_policy.hpp"
@@ -92,7 +93,8 @@ public:
     bool trace=false,early_moves=false,short_tail=false;
     float threshold=0;
     DraftPolicy policy;
-    int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap){
+    int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap,
+              const DraftGuide* guide=nullptr){
         auto begin=std::chrono::steady_clock::now();
         int pos=run.tokens.size();
         StepWatch::Token token_watch(run.watch,pos);
@@ -100,7 +102,8 @@ public:
         int start=std::max(q.seeded,pos-spark::window);
         require(pos>start,"stale draft state");
         head->seed(start,pos-start);
-        auto path=head->propose(token);
+        bool read_peaks=guide && guide->applicable() && head->walk_mode==spark_gpu::peak_walk;
+        auto path=head->propose(token,read_peaks);
         std::copy_n(path.begin(),cap,ids+1);
         q.seeded=pos;
         // The draft uses its own expert slots. At this boundary
@@ -114,6 +117,9 @@ public:
         }
         static_assert(spark::width==5);
         int count=policy.choose(head->margins,threshold,cap);
+        // Longer paths condition later guesses on this first token.
+        // Leave them intact. Packed clients also keep the original path.
+        if(read_peaks && count==1)ids[1]=guide->guess(ids[1],head->first_peaks(),spark::vocab);
         double draft_time=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
         q.drafting+=draft_time;
         if(!count){
@@ -171,7 +177,8 @@ public:
     // distribution reached by the accepted prefix. A mismatch is the next
     // output itself. Never consume RNG on uncommitted suffix rows.
     template<class Draw>
-    bool attempt(Request& q,Runner& run,Dynamic& source,int token,int remaining,bool sampled,Draw draw){
+    bool attempt(Request& q,Runner& run,Dynamic& source,int token,int remaining,const DraftGuide& guide,Draw draw){
+        bool sampled=guide.temperature>0;
         require(!q.queued() && remaining>0,"unexpected verifier step");
 #ifdef FLASH_SPARK
         int cap=5;
@@ -187,7 +194,7 @@ public:
 #ifdef FLASH_SPARK
         double draft_time=q.drafting;
         if(head){
-            count=draft(q,run,source,token,ids,cap);
+            count=draft(q,run,source,token,ids,cap,&guide);
             draft_time=q.drafting-draft_time;
         }else
 #endif

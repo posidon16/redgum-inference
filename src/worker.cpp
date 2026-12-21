@@ -827,7 +827,7 @@ int main(int argc,char** argv)try{
                     return sample_logits(left,right,peak,temp,p,rng);
                 };
                 if(proposals.queued() || (verifier && speculate &&
-                   verifier->attempt(proposals,run,source,job.last,max_tokens-emitted,temp>0,draw))){
+                   verifier->attempt(proposals,run,source,job.last,max_tokens-emitted,{temp,p,rng},draw))){
                     best=proposals.pop();
                     verified=true;
                 }else best=run.step(job.last,source,true);

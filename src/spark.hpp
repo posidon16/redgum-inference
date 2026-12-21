@@ -11,6 +11,8 @@ class Engine {
     Runner& run;
     Vector* embeds=nullptr;
     int* result=nullptr;
+    float* peaks=nullptr;
+    static constexpr int peak_size=3*spark_gpu::peak_blocks;
     static constexpr size_t per_expert=3*matrix_bytes;
     // Each rank receives a contiguous group of q/o heads, half the
     // shared channels, and the corresponding half of every routed expert.
@@ -62,6 +64,7 @@ class Engine {
             d.path=c.allocate<int>(width);
             d.margin=c.allocate<float>(width);
             margins=c.pinned<float>(width);
+            peaks=c.pinned<float>(peak_size);
             result=c.pinned<int>(width);
             embeds=c.pinned<Vector>(2);
             run.embed.copy(noise,embeds[1].data());
@@ -142,7 +145,8 @@ public:
             for(int i=0;i<n;i+=6)spark_gpu::seed(gpu[r],c.taps,pos+i,std::min(6,n-i),c.stream);
         },false);
     }
-    std::array<int,width> propose(int anchor){
+    std::span<const float> first_peaks()const{return {peaks,peak_size};}
+    std::array<int,width> propose(int anchor,bool read_peaks=false){
         int pos=run.tokens.size();
         require(anchor>=0 && anchor<vocab && pos>0 && pos+width<=flash256::capacity,"draft boundary");
         run.embed.copy(anchor,embeds[0].data());
@@ -192,6 +196,9 @@ public:
         if(walk_mode)spark_gpu::test_walk(gpu[0],gpu[1].a,anchor,c.stream,walk_mode,walk_threshold);
         else spark_gpu::walk(gpu[0],gpu[1].a,anchor,c.stream);
         run.watch.main.set("draft_readback");
+        // Later steps have their own scratch. Queue this small read with
+        // the existing path/margin copies, before their one stream sync.
+        if(read_peaks && walk_mode==spark_gpu::peak_walk)c.get(peaks,gpu[0].a[0].raw,peak_size);
         c.get(result,gpu[0].path,width);c.get(margins,gpu[0].margin,width);c.sync();
         std::array<int,width> ids;
         std::copy_n(result,width,ids.data());
