@@ -27,7 +27,7 @@ Redgum also accepts `thinking.type` set to `enabled` for Messages. The local mod
 
 The pinned DeepSeek template maps `minimal` and `low` to 50, `medium`, `high` and `xhigh` to 75, and `max` to 100. These are effort levels, not token counts. Chat Completions accepts an integer from 1 through 100 for finer control, subject to client validation. The template options `chat_template_kwargs.enable_thinking`, `thinking` and `thinking_mode` remain available. A disabled mode or an explicit `none` turns thinking off.
 
-**Output limits include reasoning.** A low limit can end a request before the first visible word. Allow space for both phases, or disable thinking for short deterministic answers. The adapter still defaults to at most 8,192 output tokens when the client omits a limit. The 256K context pool includes input and reserved output. The private raw completions endpoint takes a preformatted prompt and adds no chat template.
+**Output limits include reasoning.** A low limit can end a request before the first visible word. Allow space for both phases, or disable thinking for short deterministic answers. The adapter and direct worker chat both allow up to 8,192 output tokens when the client omits a limit. The 256K context pool includes input and reserved output. The private raw completions endpoint takes a preformatted prompt, adds no chat template and retains its 128-token default.
 
 To change process defaults, set the following in the environment of both the adapter and the worker before launching them. This example restores greedy chat without thinking.
 

@@ -31,6 +31,20 @@ class Options(unittest.TestCase):
             self.assertEqual(data["temperature"], .2)
             self.assertTrue(adapter.prepare(self.request(reasoning_effort="high"))[0]["redgum_reasoning"])
 
+    def test_output_budget(self):
+        fmt = adapter.FMT
+        for effort in ("medium", "none"):
+            body = self.request(reasoning_effort=effort)
+            self.assertEqual(fmt.parse(body, True)[0][1], 8192)
+            self.assertEqual(adapter.prepare(body)[0]["max_tokens"], 8192)
+            with patch.object(adapter.serve, "MAX_CTX", len(fmt.parse(body, True)[0][0])+10):
+                self.assertEqual(fmt.parse(body, True)[0][1], 10)
+                self.assertEqual(adapter.prepare(body)[0]["max_tokens"], 10)
+                with self.assertRaises(ValueError):
+                    fmt.parse(dict(body, max_tokens=11), True)
+                self.assertEqual(fmt.parse(dict(body, max_completion_tokens=5), True)[0][1], 5)
+        self.assertEqual(fmt.parse(dict(prompt=[10]), False)[0][1], 128)
+
     def test_effort_and_aliases(self):
         for value, budget in (("minimal", 50), ("low", 50), ("medium", 75), ("high", 75),
                               ("xhigh", 75), ("max", 100), (1, 1), (100, 100)):

@@ -53,7 +53,10 @@ class Formatter:
         else:
             check(isinstance(prompt,list) and all(type(i) is int and 0<=i<129280 for i in prompt),'Expected text or token IDs')
             ids=prompt
-        limit=d.get('max_completion_tokens',d.get('max_tokens',128))
+        # A short raw completion budget can end a thinking chat before
+        # the first answer token. Match the adapter's chat allowance.
+        default_limit=min(8192,MAX_CTX-len(ids)) if chat else 128
+        limit=d.get('max_completion_tokens',d.get('max_tokens',default_limit))
         check(0<len(ids)<MAX_CTX and type(limit) is int and 0<limit<=MAX_CTX-len(ids),f'Prompt and output must fit in {MAX_CTX} tokens')
         temp=generation.request_temperature(d)
         p=d.get('top_p',1.0)
