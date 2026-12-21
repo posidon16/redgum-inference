@@ -255,9 +255,9 @@ __device__ __forceinline__ int length(int end,int ratio){
 }
 #include "verify_heads.inc"
 namespace verify {
-__global__ void prepare(State* a,const Index* ix,const Undo* undo,const U* ring,const U* extra,
-                        int layer,int ratio,int start,int rows,int offset){
-    int t=blockIdx.y,pos=start+t,k=threadIdx.x;
+__device__ __forceinline__ void prepare_row(State* a,const Index* ix,const Undo* undo,const U* ring,const U* extra,
+                        int layer,int ratio,int start,int rows,int offset,int t){
+    int pos=start+t,k=threadIdx.x;
     a+=t;
     if(blockIdx.x<32){
         auto q=a->qb+blockIdx.x*512;
@@ -284,19 +284,21 @@ __global__ void prepare(State* a,const Index* ix,const Undo* undo,const U* ring,
     }
     ds::tiles(a)[group*512+k]=v;
 }
+__global__ void prepare(State* a,const Index* ix,const Undo* undo,const U* ring,const U* extra,
+                        int layer,int ratio,int start,int rows,int offset){
+    prepare_row(a,ix,undo,ring,extra,layer,ratio,start,rows,offset,blockIdx.y);
+}
 __global__ void score(State* a,int start,int ratio){
     ds::score_eight_body(a+blockIdx.z,length(start+blockIdx.z+1,ratio));
 }
-__global__ void probabilities(State* a,const float* sink,int start,int ratio){
-    ds::probability_body(a+blockIdx.y,sink,length(start+blockIdx.y+1,ratio));
+template<class P> __global__ void probabilities(State* a,const float* sink,P start,int ratio){
+    ds::probability_body(a+blockIdx.y,sink,length(position(start,blockIdx.y)+1,ratio));
 }
 __global__ void values(State* a,int start,int ratio){
     int pos=start+blockIdx.z;
     ds::values_eight_body<64>(a+blockIdx.z,length(pos+1,ratio),pos,ratio);
 }
-static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,int offset,bool sequence){
-    int ratio=l.index<2?0:l.index<20?2:1;
-    store_window<<<n,512,0,s>>>(a,l.ring,start,ratio);
+static void update_history(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,int offset,int ratio){
     if(l.compressor){
         if(n==1)same_compress<1,16,128><<<128*ratio,128,0,s>>>(a,l.compressor);
         else if(n==2)same_compress<2,16,128><<<128*ratio,128,0,s>>>(a,l.compressor);
@@ -307,6 +309,65 @@ static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::L
         store_pooled<<<n,512,0,s>>>(a,l.compressed,start,ratio);
     }
     if(l.iq)index_rows(a,ix,start,n,ratio,l,s);
+}
+// Packed decode uses one grid across all clients for window stores,
+// rotary queries, KV gather, scores, softmax and the value reduction.
+// Compressor updates and index selection remain local to each history.
+struct Windows {
+    struct Row {
+        U *ring,*extra;
+        int first,rows,slot;
+    } at[width];
+};
+__global__ void store_packed(State* a,Windows win,Positions pos,int ratio){
+    int row=blockIdx.x,j=threadIdx.x,p=pos.at[row];
+    float x=widen(narrow(ds::rotated(a[row].key,j,p,ratio!=0)));
+    win.at[row].ring[(p&127)*512+j]=ds::roundtrip<false>(x);
+}
+__global__ void prepare_packed(State* a,const Index* ix,const Undo* undo,
+                               Windows win,Positions pos,int layer,int ratio,bool keep){
+    int row=blockIdx.y;
+    auto w=win.at[row];
+    int t=row-w.first;
+    if(keep && blockIdx.x>=48 && pos.at[w.first]>=127)return;
+    prepare_row(a+w.first,ix+w.first,undo+w.slot,w.ring,w.extra,layer,ratio,
+                pos.at[w.first],w.rows,0,t);
+}
+void cache_packed(State* a,Index* ix,Undo* undo,const Segment* segments,int count,
+                  const ds::Layer& layer,Stream s){
+    int ratio=layer.index<2?0:layer.index<20?2:1;
+    Windows win{};
+    Positions positions{};
+    int n=0,end=0;
+    bool refresh=layer.index<=2 || layer.compressor || layer.iq;
+    for(int i=0;i<count;i++){
+        auto& g=segments[i];
+        end=std::max(end,g.start+g.size);
+        for(int t=0;t<g.size;t++){
+            positions.at[n]=g.start+t;
+            win.at[n++]={g.ring,g.extra,g.offset,g.size,i};
+        }
+    }
+    store_packed<<<n,512,0,s>>>(a,win,positions,ratio);
+    if(layer.compressor || layer.iq)for(int i=0;i<count;i++){
+        auto& g=segments[i];
+        auto view=layer;
+        view.keys=g.keys;view.compressed=g.extra;view.pair=g.pair;
+        update_history(a+g.offset,ix+g.offset,undo+i,g.start,g.size,view,s,0,ratio);
+    }
+    int keys=std::min(128,end)+(ratio?std::min(512,end/ratio):0);
+    int groups=refresh?(keys+7)/8:16;
+    for(int i=0;i<count;i++)if(segments[i].start<127)groups=(keys+7)/8;
+    prepare_packed<<<dim3(32+groups,n),512,0,s>>>(a,ix,undo,win,positions,layer.index,ratio,!refresh);
+    score_group<2,4,4><<<dim3((keys+31)/32,16,n),128,0,s>>>(a,positions,ratio);
+    probabilities<<<dim3(32,n),256,0,s>>>(a,layer.sink,positions,ratio);
+    if(keys<512)values_group<2,16><<<dim3(16,16,n),32,0,s>>>(a,positions,ratio);
+    else values_group<2,64><<<dim3(16,16,n),32,0,s>>>(a,positions,ratio);
+}
+static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,int offset,bool sequence){
+    int ratio=l.index<2?0:l.index<20?2:1;
+    store_window<<<n,512,0,s>>>(a,l.ring,start,ratio);
+    update_history(a,ix,undo,start,n,l,s,offset,ratio);
     int end=start+n;
     int keys=std::min(128,end)+(ratio?std::min(512,end/ratio):0);
     // Each slot owns its packed history. New selectors refresh it.

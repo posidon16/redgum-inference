@@ -33,21 +33,67 @@ class Request:
         return (n+ALIGNMENT-1)//ALIGNMENT*ALIGNMENT
 
 
-def reserve(job, active, capacity):
-    """First fit in the shared compressed history. Never displace live rows."""
-    free = set(range(WIDTH))
-    base = 0
-    for other in sorted(active, key=lambda x:x.base):
-        free.remove(other.slot)
-        if base+job.extent > other.base:
-            base = max(base, other.base+other.extent)
-    if not free or base+job.extent > capacity:
+@dataclass
+class Hint:
+    slot: int
+    base: int
+    extent: int
+    ids: list
+
+    def score(self, job):
+        # Only a placement hint. Worker checks exact IDs, image identity,
+        # marks and output budget before touching cached positions.
+        a, b = self.ids, job.params[0]
+        limit = min(len(a), len(b))
+        if limit < 128 or a[:128] != b[:128]:
+            return 0
+        lo, hi = 128, limit + 1
+        while hi-lo > 1:
+            mid = (lo+hi)//2
+            if a[lo:mid] == b[lo:mid]:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+
+def reserve(job, active, capacity, hints=None):
+    """Prefer an idle matching prefix. Never displace live rows."""
+    free = set(range(WIDTH)) - {x.slot for x in active}
+    if not free or job.extent > capacity:
         return False
-    job.slot = min(free)
-    job.base = base
-    job.remaining = len(job.params[0])
-    job.admitted = time.monotonic()
-    return True
+
+    def overlap(base, other):
+        return base < other.base+other.extent and other.base < base+job.extent
+
+    def place(base, slot):
+        if base+job.extent > capacity or any(overlap(base, x) for x in active):
+            return False
+        job.slot, job.base = slot, base
+        job.remaining = len(job.params[0])
+        job.admitted = time.monotonic()
+        if hints is not None:
+            for key, old in list(hints.items()):
+                if key == slot or overlap(base, old):
+                    del hints[key]
+        return True
+
+    if hints and job.reuse:
+        ranked = sorted(((h.score(job), h) for h in hints.values() if h.slot in free),
+                        key=lambda pair: -pair[0])
+        for score, old in ranked:
+            if score and place(old.base, old.slot):
+                return True
+        # An unrelated chat can use a free gap while retaining warm clients.
+        vacant = free - set(hints)
+        if vacant:
+            for base in [0] + sorted(x.base+x.extent for x in [*active, *hints.values()]):
+                if not any(overlap(base, h) for h in hints.values()) and place(base, min(vacant)):
+                    return True
+    for base in [0] + sorted(x.base+x.extent for x in active):
+        if place(base, min(free)):
+            return True
+    return False
 
 
 class Scheduler:
@@ -62,6 +108,7 @@ class Scheduler:
         self.capacity = capacity
         self.waiting = deque()
         self.live = deque()
+        self.hints = {}
         self.wake = threading.Condition()
         self.shutdown = False
         self.failure = None
@@ -125,6 +172,8 @@ class Scheduler:
                     for x, (finished, packet) in zip(group, replies):
                         if finished:
                             self.live.remove(x)
+                            if packet and x.reuse and len(x.params[0]) >= 256:
+                                self.hints[x.slot] = Hint(x.slot, x.base, x.extent, x.params[0])
                         if packet is not None:
                             x.replies.put_nowait(packet)
         except Exception as error:
@@ -157,7 +206,7 @@ class Scheduler:
                 if job.cancel.is_set():
                     self.waiting.popleft()
                     continue
-                if not reserve(job, self.live, self.capacity):
+                if not reserve(job, self.live, self.capacity, self.hints):
                     break
                 self.live.append(self.waiting.popleft())
             for _ in range(len(self.live)):

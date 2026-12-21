@@ -65,6 +65,12 @@ struct Ends {
     ds::U* rings[40];
     float* pairs[3];
 };
+struct Segment {
+    int start,size,offset;
+    ds::U *ring,*extra,*keys;
+    float* pair;
+};
+void cache_packed(ds::State*,ds::Index*,Undo*,const Segment*,int,const ds::Layer&,ds::Stream);
 void cache(ds::State*,ds::Index*,Undo*,int,int,const ds::Layer&,ds::Stream,int offset=0);
 // The same state and index slots must visit every layer in order in one stream.
 void cache_sequence(ds::State*,ds::Index*,Undo*,int,int,const ds::Layer&,ds::Stream,int offset=0);

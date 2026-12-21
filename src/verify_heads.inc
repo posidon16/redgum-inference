@@ -15,8 +15,11 @@ __device__ inline float rot_pair(float v,int j,int pos,bool yarn){
     return v*cosine+((j&1)?1.f:-1.f)*__shfl_xor(v,1,32)*sine;
 }
 
-template<int Heads,int Roll,int Waves> __global__ void score_group(State* a,int start,int ratio){
-    int z=blockIdx.z, n=length(start+z+1,ratio);
+struct Positions {int at[width];};
+__device__ __forceinline__ int position(int start,int t){return start+t;}
+__device__ __forceinline__ int position(const Positions& starts,int t){return starts.at[t];}
+template<int Heads,int Roll,int Waves,class P> __global__ void score_group(State* a,P start,int ratio){
+    int z=blockIdx.z, n=length(position(start,z)+1,ratio);
     int lane=threadIdx.x&31, h=blockIdx.y*Heads, group=blockIdx.x*Waves+threadIdx.x/32;
     if(group*8>=n)return;
     a+=z;
@@ -40,8 +43,8 @@ template<int Heads,int Roll,int Waves> __global__ void score_group(State* a,int 
         }
     }
 }
-template<int Heads,int D> __global__ void values_group(State* a,int start,int ratio){
-    int pos=start+blockIdx.z,n=length(pos+1,ratio);
+template<int Heads,int D,class P> __global__ void values_group(State* a,P start,int ratio){
+    int pos=position(start,blockIdx.z),n=length(pos+1,ratio);
     int h=blockIdx.y*Heads,t=threadIdx.x+blockIdx.x*32;
     a+=blockIdx.z;
     float v[Heads]={};

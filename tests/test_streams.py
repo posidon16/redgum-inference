@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-from scheduler import Request, Scheduler, reserve
+from scheduler import Hint, Request, Scheduler, reserve
 
 
 def job(n):
@@ -25,6 +25,29 @@ class Allocation(unittest.TestCase):
                 self.assertEqual((req.slot, req.base), (i, i*req.extent))
                 active.append(req)
             self.assertFalse(reserve(job(1), active, 262144))
+
+    def test_reverse_warm_order(self):
+        hints = {i: Hint(i, i*512, 512, [11]*256 + [i]*64) for i in range(4)}
+        active = []
+        for i in [3, 0, 2, 1]:
+            req = Request(([11]*256 + [i]*64 + [10], 64, 0, 1, 0), True, ())
+            self.assertTrue(reserve(req, active, 2048, hints))
+            self.assertEqual((req.slot, req.base), (i, i*512))
+            active.append(req)
+        self.assertFalse(hints)
+
+    def test_retain_and_evict(self):
+        hints = {0: Hint(0, 0, 512, [1]*512)}
+        small = job(10)
+        small.reuse = True
+        self.assertTrue(reserve(small, [], 1024, hints))
+        self.assertEqual((small.slot, small.base), (1, 512))
+        self.assertIn(0, hints)
+        large = job(1024)
+        self.assertFalse(reserve(large, [small], 1024, hints))
+        self.assertIn(0, hints)
+        self.assertTrue(reserve(large, [], 1024, hints))
+        self.assertFalse(hints)
 
     def test_replace_and_fragment(self):
         active = []

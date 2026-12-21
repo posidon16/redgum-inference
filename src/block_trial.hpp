@@ -93,6 +93,7 @@ public:
     }
     int version=1;
     bool direct_rows=false;
+    bool fused=std::getenv("REDGUM_SEPARATE_ATTENTION")==nullptr;
     int wide_wait=-1;
     bool balance=false;
     bool stagger_arm_after_attention=std::getenv("DS_STAGGER_ARM_AFTER_ATTN")!=nullptr;
@@ -312,7 +313,15 @@ public:
                 if(ready)verify::gram_fetch(a.state,side[1-r].state,n,r,d.stream);
                 else if(split)fetch_grams(r,0,n);
                 if(inputs)verify::first(a.state,n,d.layer[l],d.stream,split);
-                if(!pack.empty()){
+                if(!pack.empty() && fused){
+                    verify::Segment rows[4];
+                    for(size_t i=0;i<pack.size();i++){
+                        auto& p=pack[i];
+                        auto v=p.state[r].view(d.layer[l],l);
+                        rows[i]={p.pos,p.n,p.offset,v.ring,v.compressed,v.keys,v.pair};
+                    }
+                    verify::cache_packed(a.state,a.index,a.undo,rows,pack.size(),d.layer[l],d.stream);
+                }else if(!pack.empty()){
                     for(size_t i=0;i<pack.size();i++){
                         auto& p=pack[i];
                         auto layer=p.state[r].view(d.layer[l],l);
