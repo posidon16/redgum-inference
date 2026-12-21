@@ -149,6 +149,7 @@ class Scheduler:
         self.hints = {}
         self.priority_left = WIDTH-1
         self.previous = None
+        self.burst_left = 0
         self.wake = threading.Condition()
         self.shutdown = False
         self.failure = None
@@ -204,8 +205,7 @@ class Scheduler:
                     # full prompt chunk when no stream needs a decode turn.
                     chunk = self._chunk(job)
                     group = self._batch(job)
-                    if not job.count and not job.warm and job.remaining >= 256:
-                        self._yield_after_prompt()
+                    self._schedule_next(job, chunk)
                     self.previous = job
                 if len(group) > 1:
                     print("group", len(group), max(len(group), self.rows), *(x.slot for x in group), *self.policy,
@@ -229,6 +229,18 @@ class Scheduler:
                 self.failure = error
                 self.wake.notify_all()
             raise
+
+    def _schedule_next(self, job, chunk):
+        # Do not feed a long prompt every time the other clients receive
+        # one token. Give existing decoders at most twelve group turns
+        # before the next large slice. Newly arrived warm turns retain
+        # their own priority. The burst cannot renew on decode turns.
+        if not job.count and not job.warm and job.remaining >= 256:
+            self.burst_left = 11 if job.remaining > chunk and any(x.count for x in self.live) else 0
+            self._yield_after_prompt()
+        elif job.count and self.burst_left:
+            self.burst_left -= 1
+            self._yield_after_prompt()
 
     def _yield_after_prompt(self):
         # A large prompt slice can take seconds. Let existing streams emit

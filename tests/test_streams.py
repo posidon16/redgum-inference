@@ -191,6 +191,21 @@ class Streams(unittest.TestCase):
         self.assertEqual(Scheduler._batch(owner, c), [c, d])
         self.assertEqual(list(owner.live), [b, a, c, d])
 
+    def test_burst_is_bounded(self):
+        prompt, decoder = job(16000), job(900)
+        prompt.remaining = 12288
+        decoder.count = 7
+        owner = Scheduler.__new__(Scheduler)
+        owner.live = deque([decoder, prompt])
+        owner.batch = 4
+        owner._schedule_next(prompt, 4096)
+        for _ in range(12):
+            self.assertIs(owner.live[0], decoder)
+            owner.live.rotate(-1)
+            owner._schedule_next(decoder, 4096)
+        self.assertIs(owner.live[0], prompt)
+        self.assertEqual(owner.burst_left, 0)
+
     def test_mixed_batch(self):
         first, second, third = job(64), job(64), job(64)
         second.params = ([20], 63, .7, .95, 22)
