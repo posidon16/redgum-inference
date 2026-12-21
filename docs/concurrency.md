@@ -32,3 +32,38 @@ One coordinator owns the child process. HTTP threads enqueue and consume bounded
 The verifier packs up to six rows. Each client supplies one anchor, then optional draft tokens. Engram addresses come from each row's own causal history. Embedding, dense projection, routing, shared experts and output projection can run across the batch. Window and compressed KV addresses are relative to each segment. Rollback saves and acceptance decisions are independent. Only committed rows update the placement policy or become visible to the next draft. A single request can resume using the same attention state after another client finishes.
 
 The scheduling choices draw on [vLLM's decode priority and chunked prefill](https://docs.vllm.ai/en/stable/configuration/optimization/), [Sarathi-Serve](https://arxiv.org/abs/2403.02310), [SGLang's prefix reuse](https://arxiv.org/abs/2312.07104) and [llama.cpp's slots](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README-dev.md). The EPYC host executes routed experts on the critical path here. The public designs do not establish attainable rates for this machine. Redgum keeps prompt chunks and tentative draft rows in separate transactions.
+
+## Measurements on HomeOne, 21 December 2026
+
+The release mixed-decode reference is 60.30 tokens/s from a 35-request suite. The fresh v0.2.0 control measured 59.78 and the first scheduler build measured 60.24. All 35 reply texts, token counts and stop reasons matched the control, plus six additional quality checks. Service CPU time divided by elapsed time averaged 15.30 and 15.14 cores respectively. Cold code and tool prefill on the first scheduler measured 1,243 and 1,280 tokens/s, below the fresh control's 1,271 and 1,329. These runs are separate from the four synthetic prompts.
+
+Each row below uses a 512-token output cap per client. Group, joint and client rates are in tokens/s. The first two builds had no token-group instrumentation. The serial and interleaved rows give the range over two rounds. Packed variants are single screening runs. All checked texts matched. The joint time is the period during which every client had started generating and none had finished.
+
+| Build and configuration | Clients | Group | Joint | Per client in joint interval | Joint seconds |
+|---|---:|---:|---:|---:|---:|
+| v0.2.0 serial | 4 | 51.65–52.36 | — | — | 0 |
+| 7b2795b interleaved | 4 | 44.90–45.29 | — | — | 36.1–36.8 visible |
+| 74b9515 separate attention, four anchors | 4 | 56.40 | 59.90 | 14.97–15.00 | 33.94 |
+| 74b9515 up to six draft and anchor rows | 4 | 52.10 | 55.72 | 13.20–14.56 | 35.09 |
+| 4bbbf05 combined attention, two anchors | 2 | 52.87 | 55.16 | 27.58 | 18.49 |
+| 4bbbf05 combined attention, three anchors | 3 | 57.32 | 60.80 | 20.24–20.28 | 25.15 |
+| 4bbbf05 combined attention, four anchors | 4 | 58.25 | 62.53 | 15.63 | 32.6 |
+| 4bbbf05 combined attention, up to six draft and anchor rows | 4 | 53.68 | 57.56 | 13.56–15.01 | 33.8 |
+
+The initial 4bbbf05 chat test passed 32/32 answers. Median time to first visible text was 123 ms for an identical prompt, 873 ms on follow-up, 596 ms opening a branch and 1,539 ms on return. Three chats grew across a reservation boundary and required fresh prefill, up to 25.75 s. This motivates the aligned growth space and retained branch extents in 6a7d7d0. The mixed greedy and seeded sampling test passed on 4bbbf05 including a sampled disconnect, a greedy disconnect and four new requests.
+
+## What limits the four-client rate?
+
+The packed target can execute several clients' dense projections together. The selected experts are harder to share. With 74b9515, the mean four-anchor step across 603 samples took 16.99 ms up to routing, 47.46 ms in the expert phase, 0.91 ms for the output head and 0.10 ms for inputs. These are host intervals and include overlapping work. Of 243.60 host assignments left per four anchors after redirection, 243.46 had distinct weights within their layer.
+
+An expert occupies 9,134,080 bytes on each rank, including losslessly packed scales. Each target token selects 40 × 6 experts. The 2,040-token tail of the four-anchor run touched 13,019 distinct experts. The permanent GPU hit rate was 64.77%. A synthetic host replay with 16 threads per rank measured 120.14 GB/s of useful expert work and 125.60 GB/s read-only. Two simultaneous uploads of expert-sized blocks measured about 27.5 GB/s per card. A memory copy test and an inference workload stress different parts of the machine.
+
+For an optimistic estimate, set `REDGUM_COMMITTED_ROUTES` to a **new** private trace filename before worker startup. Use it only with synthetic traffic. Each committed row records its layer, permanent hit count and six expert IDs in native uint16 format. Keep traces local. Select an uninterrupted decode tail with complete token boundaries. Exclude known-input appends, which may be recorded in layer order. For example, for an isolated four-client, 512-token run ending with 2,040 complete target tokens, run
+
+```sh
+end=$(stat -c %s "$trace")
+python3 tools/route_ceiling.py "$trace" --begin "$((end-2040*640))" --end "$end" \
+    --capacity 2560 --widths 4 --bandwidth 120.14 125.6 153.6
+```
+
+Replay grants a free initial cache, perfect future knowledge, free bypass and one load per missing expert across each four-token group. It ignores the draft, dense layers, shared experts, writes, routing, transfers and compute. The same trace costs at least 0.697 GB per target token in this model with 2,560 whole expert slots. Sustaining 240 tokens/s would need 167 GB/s, above the 153.6 GB/s nominal for eight DDR4-2400 channels. A hypothetical 3,500 slots reduces that estimate to 114 GB/s but consumes 59.5 GiB for experts alone. The two cards have 64 GiB in total. These estimates apply to the recorded order, storage representation, group size and cache allowance. Different scheduling, compression or model architectures can change the result.
