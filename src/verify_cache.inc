@@ -359,7 +359,7 @@ void cache_packed(State* a,Index* ix,Undo* undo,const Segment* segments,int coun
     int groups=refresh?(keys+7)/8:16;
     for(int i=0;i<count;i++)if(segments[i].start<127)groups=(keys+7)/8;
     prepare_packed<<<dim3(32+groups,n),512,0,s>>>(a,ix,undo,win,positions,layer.index,ratio,!refresh);
-    score_group<2,4,4><<<dim3((keys+31)/32,16,n),128,0,s>>>(a,positions,ratio);
+    score_group<4,4,4><<<dim3((keys+31)/32,8,n),128,0,s>>>(a,positions,ratio);
     probabilities<<<dim3(32,n),256,0,s>>>(a,layer.sink,positions,ratio);
     if(keys<512)values_group<2,16><<<dim3(16,16,n),32,0,s>>>(a,positions,ratio);
     else values_group<2,64><<<dim3(16,16,n),32,0,s>>>(a,positions,ratio);
@@ -376,7 +376,7 @@ static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::L
     const bool keep=sequence && start>=127 && l.index>2 && !l.compressor && !l.iq;
     int groups=keep?16:(keys+7)/8;
     prepare<<<dim3(32+groups,n),512,0,s>>>(a,ix,undo,l.ring,l.compressed,l.index,ratio,start,n,offset);
-    score_group<2,4,4><<<dim3((keys+31)/32,16,n),128,0,s>>>(a,start,ratio);
+    score_group<4,4,4><<<dim3((keys+31)/32,8,n),128,0,s>>>(a,start,ratio);
     probabilities<<<dim3(32,n),256,0,s>>>(a,l.sink,start,ratio);
     if(keys<512)values_group<2,16><<<dim3(16,16,n),32,0,s>>>(a,start,ratio);
     else values_group<2,64><<<dim3(16,16,n),32,0,s>>>(a,start,ratio);

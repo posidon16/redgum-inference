@@ -18,6 +18,24 @@ __device__ inline float rot_pair(float v,int j,int pos,bool yarn){
 struct Positions {int at[width];};
 __device__ __forceinline__ int position(int start,int t){return start+t;}
 __device__ __forceinline__ int position(const Positions& starts,int t){return starts.at[t];}
+// Fold adjacent column pairs at offsets 16, 8 and 4. The last two
+// steps finish in subgroups of four. Each output sees the same order
+// of additions as the original lane-zero butterfly.
+template<int Columns> __device__ __forceinline__ void fold_keys(float* d,int lane){
+    constexpr int stride=Columns*2;
+    #pragma unroll
+    for(int i=0;i<Columns/2;i++){
+        float a=d[2*i],b=d[2*i+1];
+        float remote=__shfl_xor(lane&stride ? a:b,stride,32);
+        d[i]=lane&stride ? remote+b:a+remote;
+    }
+    if constexpr(Columns>2)fold_keys<Columns/2>(d,lane);
+    else{
+        d[0]+=__shfl_xor(d[0],2,32);
+        d[0]+=__shfl_xor(d[0],1,32);
+    }
+}
+
 template<int Heads,int Roll,int Waves,class P> __global__ void score_group(State* a,P start,int ratio){
     int z=blockIdx.z, n=length(position(start,z)+1,ratio);
     int lane=threadIdx.x&31, h=blockIdx.y*Heads, group=blockIdx.x*Waves+threadIdx.x/32;
@@ -36,11 +54,11 @@ template<int Heads,int Roll,int Waves,class P> __global__ void score_group(State
     }
     #pragma unroll
     for(int b=0;b<Heads;b++){
-        #pragma unroll
-        for(int i=0;i<8;i++){
-            float v=ds::sum(d[b][i])*0.04419417382415922f;
-            if(!lane && group*8+i<n)a->logits[(h+b)*641+group*8+i]=v;
-        }
+        fold_keys<8>(d[b],lane);
+        // The high lane bits select the surviving key in reverse order.
+        int col=(lane>>4)|((lane>>2)&2)|(lane&4);
+        if(!(lane&3) && group*8+col<n)
+            a->logits[(h+b)*641+group*8+col]=d[b][0]*0.04419417382415922f;
     }
 }
 template<int Heads,int D,class P> __global__ void values_group(State* a,P start,int ratio){
