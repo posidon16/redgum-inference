@@ -66,7 +66,7 @@ def responses():
 
 
 def messages():
-    args = dict(model=MODEL, messages=MESSAGES, max_tokens=512, temperature=0, thinking=dict(type="adaptive"))
+    args = dict(model=MODEL, messages=MESSAGES, max_tokens=512, extra_body={"temperature": 0}, thinking=dict(type="adaptive"))
     whole = ANTHROPIC.messages.create(**args)
     assert [i.type for i in whole.content] == ["thinking", "text"]
     count = ANTHROPIC.messages.count_tokens(model=MODEL, messages=MESSAGES, thinking=dict(type="adaptive"))

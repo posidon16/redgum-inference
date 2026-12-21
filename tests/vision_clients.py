@@ -14,7 +14,7 @@ o = OpenAI(base_url=url+"/v1", api_key="local", max_retries=0, timeout=180)
 a = Anthropic(base_url=url, api_key="local", max_retries=0, timeout=180)
 model = "deepseek-v4.1-flash-1214"
 opts = dict(model=model, temperature=0, reasoning_effort="none")
-messages_opts = dict(model=model, temperature=0, thinking={"type":"disabled"})
+messages_opts = dict(model=model, extra_body={"temperature": 0}, thinking={"type":"disabled"})
 f = io.BytesIO()
 im = Image.new("RGB",(640,480),"white")
 ImageDraw.Draw(im).rectangle((90,30,550,450), fill="blue")
