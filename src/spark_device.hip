@@ -46,10 +46,29 @@ __global__ void rotate_keys(const U* k,U* ring,int pos,int pitch,bool query){
     int row=query?t+128:((pos+t)&127);
     ring[row*512+j]=ds::roundtrip<false>(x);
 }
-void seed(Device d,const U* taps,int start,int n,Stream s){
+void project_seed(Device d,const U* taps,int start,int n,Stream s){
     if(n<1 || n>6 || start<0 || start+n>flash256::capacity)throw std::runtime_error("draft input range");
-    product_rows<15360,6>(d.main,taps,d.context,H,s,1,15360,H,n,start);
-    ds::rms<H><<<n,256,0,s>>>(d.context,d.norm);
+    int rows=packed_projection()?H/2:H;
+    product_rows<15360,6>(d.main,taps,packed_projection()?d.partial:d.context,rows,s,1,15360,rows,n,start);
+}
+// Gather once per value. Keep the thread ownership and reduction order
+// of ds::rms<H>, including the BF16 rounding after the projection.
+__global__ void join_seed(const U* left,const U* right,U* out,const float* weight){
+    constexpr int half=H/(2*256);
+    int i=threadIdx.x,j=blockIdx.x*(H/2)+i;
+    float x[2*half],sq=0;
+    #pragma unroll
+    for(int k=0;k<2*half;k++){
+        x[k]=widen((k<half?left:right)[j+(k%half)*256]);
+        sq+=x[k]*x[k];
+    }
+    float inv=1.f/sqrtf(ds::total<256>(sq)/float(H)+1e-20f);
+    #pragma unroll
+    for(int k=0;k<2*half;k++)out[blockIdx.x*H+i+256*k]=narrow(x[k]*inv*weight[i+256*k]);
+}
+void finish_seed(Device d,const U* left,const U* right,int start,int n,Stream s){
+    if(packed_projection())join_seed<<<n,256,0,s>>>(left,right,d.context,d.norm);
+    else ds::rms<H><<<n,256,0,s>>>(d.context,d.norm);
     for(auto& l:d.l){
         product_rows<H,6>(l.kv,d.context,d.keys,512,s,1,H,512,n);
         ds::rms<512><<<n,256,0,s>>>(d.keys,l.kv_norm);

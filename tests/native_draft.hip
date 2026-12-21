@@ -54,6 +54,33 @@ struct Trial{
             }
             if(actual!=ref)throw std::runtime_error(std::string("score mismatch ")+label);
             scores+=ref.size();
+            if constexpr(K==15360){
+                // Emulate both ranks on this device. The split must cover
+                // entire scale groups, and remain exact across ring wrap.
+                std::vector<float> weight(H);
+                for(auto& v:weight)v=float(int(rnd()&65535)-32768)/32768.f;
+                float* norm;
+                check(hipMalloc(&norm,H*sizeof(float)));
+                check(hipMemcpy(norm,weight.data(),H*sizeof(float),hipMemcpyHostToDevice));
+                ds::rms<H><<<n,256>>>(y,norm);
+                check(hipMemcpy(ref.data(),y,ref.size()*2,hipMemcpyDeviceToHost));
+                U* halves;
+                check(hipMalloc(&halves,ref.size()*2));
+                for(int rank=0;rank<2;rank++){
+                    Device d{};
+                    auto span=std::span<const U>(host).subspan(rank*host.size()/2,host.size()/2);
+                    auto shard=flash::spark::pack_projection(span,K);
+                    check(hipMemcpy(w[1],shard.data(),shard.size(),hipMemcpyHostToDevice));
+                    d.main=w[1];d.partial=halves+rank*ref.size()/2;
+                    project_seed(d,x,126,n,nullptr);
+                }
+                join_seed<<<n,256>>>(halves,halves+ref.size()/2,y,norm);
+                check(hipMemcpy(actual.data(),y,ref.size()*2,hipMemcpyDeviceToHost));
+                if(ref!=actual)throw std::runtime_error("split seed mismatch");
+                check(hipFree(halves));check(hipFree(norm));
+                check(hipMemcpy(w[1],pack.data(),pack.size(),hipMemcpyHostToDevice));
+                scores+=ref.size();
+            }
             if(n!=(Batch==6?3:5))continue;
             std::array<float,9> times[2];
             for(int rep=0;rep<9;rep++)for(int j=0;j<2;j++){

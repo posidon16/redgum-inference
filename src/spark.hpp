@@ -50,13 +50,15 @@ class Engine {
         c.taps=c.allocate<u16>(window*3*hidden);
         c.trial_taps=c.allocate<u16>(6*3*hidden);
         d.a=c.allocate<ds::State>(width);
+        // Keep each rank's partial projection alive while its peer reads it.
         d.context=c.allocate<u16>(6*hidden);
+        if(spark_gpu::packed_projection())d.partial=c.allocate<u16>(6*hidden/2);
         d.keys=c.allocate<u16>(6*512);
         d.query=c.allocate<u16>(width*16384);
         d.table=device_lut(c.hot.get());
         d.norm=f("dspark.enc.output_norm.weight",hidden);
         d.outnorm=f("dspark.output_norm.weight",hidden);
-        d.main=b("dspark.fc.weight",hidden,3*hidden);
+        d.main=b("dspark.fc.weight",hidden,3*hidden,spark_gpu::packed_projection()?1:0);
         if(!r){
             d.prev=b("dspark.markov_w1.weight",vocab,markov);
             d.next=b("dspark.markov_w2.weight",vocab,markov);
@@ -140,10 +142,26 @@ public:
     void seed(int pos,int n){
         require(pos>=0 && n>0 && n<=128 && pos+n<=int(run.tokens.size()) &&
                 pos>=int(run.tokens.size())-128,"draft seed bounds");
-        run.both([&](int r){
-            auto& c=*run.c[r];c.select();
-            for(int i=0;i<n;i+=6)spark_gpu::seed(gpu[r],c.taps,pos+i,std::min(6,n-i),c.stream);
-        },false);
+        // The native draft shards the encoder by output row. Each wave
+        // still computes an entire dot product. Exchange the two halves
+        // before normalizing, then fence both readers before scratch reuse.
+        const bool split=spark_gpu::packed_projection();
+        for(int i=0;i<n;i+=6){
+            int count=std::min(6,n-i);
+            run.both([&](int r){
+                auto& c=*run.c[r];c.select();
+                if(split && i)c.await_peer(*run.c[1-r],1);
+                spark_gpu::project_seed(gpu[r],c.taps,pos+i,count,c.stream);
+                if(split)c.announce(0);
+            },false);
+            run.both([&](int r){
+                auto& c=*run.c[r];c.select();
+                if(split)c.await_peer(*run.c[1-r],0);
+                spark_gpu::finish_seed(gpu[r],gpu[0].partial,gpu[1].partial,pos+i,count,c.stream);
+                if(split)c.announce(1);
+            },false);
+        }
+        if(split)run.both([&](int r){run.c[r]->await_peer(*run.c[1-r],1);},false);
     }
     std::span<const float> first_peaks()const{return {peaks,peak_size};}
     std::array<int,width> propose(int anchor,bool read_peaks=false){

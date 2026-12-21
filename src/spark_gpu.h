@@ -20,14 +20,15 @@ struct Device {
     Stage l[3];
     const U *main,*prev,*next;
     const float *norm,*outnorm,*table;
-    U *context,*keys,*query;
+    U *context,*keys,*query,*partial;
     float *scores;
     int *path;
     float* margin;
 };
 void projection(int mode);
 bool packed_projection();
-void seed(Device,const U*,int,int,Stream);
+void project_seed(Device,const U*,int,int,Stream);
+void finish_seed(Device,const U*,const U*,int,int,Stream);
 void attention(Device,int,int,Stream);
 void start_group(State*,Stream);
 void experts(Device,int,const State*,Stream,bool grouped=false);
