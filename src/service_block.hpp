@@ -42,6 +42,11 @@ public:
     bool profile=std::getenv("REDGUM_PROFILE_PACK")!=nullptr;
     PrefixCache* chat_cache=nullptr;
     explicit ServiceBlock(Runner& r,int version):block(r){block.version=version;}
+    void tune_batch(bool pipeline,int first,int second,int limit){
+        require(first>=0 && first<=36 && second>=0 && second<=36 && limit>=0 && limit<=2,
+                "packed assist policy");
+        block.pipeline=pipeline;block.assist_min=first;block.second_min=second;block.assist_max=limit;
+    }
     void bind_history(int r){block.bind_history(r);}
     void wide_wait(int count){
         require(count>=0 && count<=65536,"wide verification hint");

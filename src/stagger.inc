@@ -2,7 +2,7 @@
 // subgroup A the GPUs run attention for B in the same layer. While the
 // CPU works on B the GPUs can start A in the following layer. The last
 // gather of each subgroup is ordered before that subgroup's next join.
-template<class Source> void stagger(int n,Source& source){
+template<class Source> void stagger(int n,Source& source,std::span<const Segment> pack={}){
     require(n>=2 && n<=6 && (run.c[0]->mode&256) && (run.c[1]->mode&256),
             "staggered verifier configuration");
     struct Slice{int first,size;};
@@ -49,7 +49,8 @@ template<class Source> void stagger(int n,Source& source){
             if(d.taps && l>=37)ds::capture_mean(d.trial_taps,state,l-37,base,width,d.stream);
             if(split)fetch_grams(r,base,width);
             verify::first(state,width,d.layer[l],d.stream,split);
-            verify::cache_sequence(state,a.index+base,a.undo,start+base,width,d.layer[l],d.stream,base);
+            if(pack.empty())verify::cache_sequence(state,a.index+base,a.undo,start+base,width,d.layer[l],d.stream,base);
+            else packed_attention(r,l,pack.subspan(base,width),base);
             verify::parallel_outputs(state,width,d.layer[l],d.stream);
             d.announce(0);
         },false);
@@ -84,7 +85,8 @@ template<class Source> void stagger(int n,Source& source){
         Assist extra(buffers);
         if(balance){
             extra.redirect(assist_store,l,plans+base,side[0].post+base,width);
-            extra.select(plans+base,width,6,2,1,heat);
+            if(pack.empty())extra.select(plans+base,width,6,2,1,heat);
+            else extra.select(plans+base,width,assist_min,assist_max,1,heat,second_min);
         }
         if(trace_cost){
             const u8* seen[Max*chosen];int different=0;

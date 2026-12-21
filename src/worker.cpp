@@ -618,7 +618,20 @@ int main(int argc,char** argv)try{
             require(bool(in>>command>>count>>budget) && count>=2 && count<=4,"group command");
             for(int i=0;i<count;i++)require(bool(in>>ids[i]),"group id");
             decode_mode(true,streams->lendable(),false);
+            // Optional lab policy supplied by the local scheduler, never by HTTP.
+            Policy normal=policy;
+            normal.min_gain=4.15f;
+            auto packed=normal;
+            int stagger=0,first=4,second=6,limit=2;
+            if(in>>stagger){
+                require(bool(in>>first>>second>>limit>>packed.decay>>packed.min_gain) &&
+                        (stagger==0 || stagger==1) && packed.decay>=.9f && packed.decay<1.f &&
+                        packed.min_gain>=0 && packed.min_gain<=100,"group placement policy");
+            }
+            verifier->tune_batch(stagger,first,second,limit);
+            source.heat.configure(packed);
             streams->step(source,std::span(ids,count),budget);
+            source.heat.configure(normal);
             for(int i=0;i<count;i++){
                 int id=ids[i];
                 auto& j=streams->jobs[id];

@@ -93,6 +93,19 @@ public:
     }
     int version=1;
     bool direct_rows=false;
+    bool pipeline=false;
+    int assist_min=4,assist_max=2,second_min=6;
+    void packed_attention(int r,int l,std::span<const Segment> pack,int slot){
+        auto& d=*run.c[r];auto& a=side[r];
+        verify::Segment rows[4];
+        int base=pack.front().offset;
+        for(size_t i=0;i<pack.size();i++){
+            auto& p=pack[i];
+            auto v=p.state[r].view(d.layer[l],l);
+            rows[i]={p.pos,p.n,p.offset-base,v.ring,v.compressed,v.keys,v.pair};
+        }
+        verify::cache_packed(a.state+base,a.index+base,a.undo+slot,rows,pack.size(),d.layer[l],d.stream);
+    }
     bool fused=std::getenv("REDGUM_SEPARATE_ATTENTION")==nullptr;
     int wide_wait=-1;
     bool balance=false;
@@ -280,6 +293,7 @@ public:
         const bool overlap=version==13 && greedy_only && run.reader && n>=2 && n<=4;
         gram_blocks+=overlap;
         if(n>=split_min && pack.empty())stagger(n,source);
+        else if(pipeline && n==4 && pack.size()==4)stagger(n,source,pack);
         else for(int l=0;l<layers;l++){
             using Time=std::chrono::steady_clock;
             auto& predicted=forecast[n][l];
@@ -314,13 +328,7 @@ public:
                 else if(split)fetch_grams(r,0,n);
                 if(inputs)verify::first(a.state,n,d.layer[l],d.stream,split);
                 if(!pack.empty() && fused){
-                    verify::Segment rows[4];
-                    for(size_t i=0;i<pack.size();i++){
-                        auto& p=pack[i];
-                        auto v=p.state[r].view(d.layer[l],l);
-                        rows[i]={p.pos,p.n,p.offset,v.ring,v.compressed,v.keys,v.pair};
-                    }
-                    verify::cache_packed(a.state,a.index,a.undo,rows,pack.size(),d.layer[l],d.stream);
+                    packed_attention(r,l,pack,0);
                 }else if(!pack.empty()){
                     for(size_t i=0;i<pack.size();i++){
                         auto& p=pack[i];
@@ -390,7 +398,8 @@ public:
                 // Only lower the threshold on the ordinary draft check.
                 // After the first move, require six remaining assignments
                 // to send another half over the same upload stream.
-                extra.select(plans,n,greedy_only?4:5,2,1,heat,greedy_only?6:0);
+                if(!pack.empty())extra.select(plans,n,assist_min,assist_max,1,heat,second_min);
+                else extra.select(plans,n,greedy_only?4:5,2,1,heat,greedy_only?6:0);
             }
             int first=hidden;
             if(partial && greedy_only && balance && version==13 && !extra.jobs && assist_store &&

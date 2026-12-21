@@ -102,6 +102,7 @@ class Scheduler:
         self.rows = int(os.getenv("REDGUM_BATCH_ROWS", "6"))
         if not 1 <= self.batch <= WIDTH or not 0 <= self.rows <= 6:
             raise ValueError("invalid batch parameters")
+        self.policy = os.getenv("REDGUM_BATCH_POLICY", "").split()
         self.profiling = os.getenv("REDGUM_PROFILE_TIME") == "1"
         self.writer = proc.stdin
         self.reader = reader
@@ -163,7 +164,7 @@ class Scheduler:
                     chunk = 1024 if any(x.count for x in self.live if x is not job) else 16384
                     group = self._batch(job)
                 if len(group) > 1:
-                    print("group", len(group), max(len(group), self.rows), *(x.slot for x in group),
+                    print("group", len(group), max(len(group), self.rows), *(x.slot for x in group), *self.policy,
                           file=self.writer, flush=True)
                     replies = [self._reply(x, self._read()) for x in group]
                 else:
