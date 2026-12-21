@@ -1,6 +1,17 @@
 # Concurrent inference experiments
 
-This is development work on top of v0.2.0 (`3314648`). The four-client target is **60 generated tokens/s for each client**, all four decoding concurrently. Returning a fourth HTTP response eventually is insufficient. The lab runs on a 48-core EPYC 7642 with DDR4-2400 and two 32 GiB Radeon AI PRO R9700 cards. No checkpoint conversion, expert pruning or lossy cache changes are included.
+**Development goal achieved under the revised target, 21 December 2026.** One loaded model can serve up to four independent streams. We accepted the measured performance on HomeOne as the v0.3 development milestone. The original stretch target of 60 generated tokens/s per client at four clients remains unmet. This is a local development branch based on v0.2.0 (`3314648`). [Single-user release checks](#single-user-release-check) flagged some slower cases. The deployment remains on v0.2.0.
+
+The host has a 48-core EPYC 7642 with DDR4-2400 and two 32 GiB Radeon AI PRO R9700 cards. The model keeps its native weight precision and full expert routing. The key hardware constraints are GPU memory capacity and the bandwidth available to read experts that reside in host RAM. The figures below are measurements for this machine and workload. They do not establish a hard maximum.
+
+| Active clients | Generated tokens/s per client | Combined tokens/s |
+|---|---:|---:|
+| 1 | 60.64 | 60.64 |
+| 2 | 27.35 | 54.69 |
+| 3 | 20.31–20.35 | 61.01 |
+| 4 | 17.02–17.05 | 68.10 |
+
+These are results from `7b684f1` with the optional adaptive scheduler enabled. The one-client number uses the full 35-request mixed suite. The single TypeScript prompt used to start the concurrency sweep measured 55.94 tokens/s. The multi-client rows use distinct 512-token greedy responses over the common decode interval. Four 64K contexts reached 16.00–16.03 each. With four sampled responses we measured 14.73 each. A long incoming prompt can interrupt generation. Active clients share a changing amount of work, so a fixed per-client speed is not guaranteed.
 
 ## Reproducing the comparison
 
@@ -23,6 +34,63 @@ python3 -B tests/bench_budget.py "$REDGUM_TOKENIZER" long.json --extent 65536 --
 ```
 
 The four synthetic prompts are TypeScript, fiction, PostgreSQL and a science explanation. All use greedy generation, 512 new tokens and disabled prompt caching. For the v0.2.0 run, disable the scheduler and profiling. Each run writes a new file. The reference check validates answer bytes, completion length and stop reason. The chat test needs the companion adapter on port 18082. It changes conversation branches and asks each client to recall its own project word. The budget test reserves the exact extent including generation capacity and checks a distinct answer per request.
+
+## Single-user release check
+
+**Release decision pending.** Keep v0.2.0 on the LAN. Enabling the scheduler is opt-in. Accepting the concurrency results does not waive the single-user requirement. A cold request with one client still uses the scheduler when enabled, so test that path too. The results here cover the native profile with vision, full routing and DSpark. Repeat the suite with the exact settings and binary proposed for release, including the default fixed schedule and the serial path.
+
+At `7b684f1` a lone stream can read the first Engram layer of its next 16K prompt slice while the GPUs process the current slice. Before reuse the worker checks the starting position and token IDs. Opening a different request or cancelling discards the pending slice. With 261,888 input tokens and code first, prefill rose from 979 to 1,030 tokens/s for code and from 981 to 1,031 for prose. The full replay below used the original order, with prose first at this size.
+
+| Single-client metric | Published v0.2.0 | Fresh v0.2.0 | Concurrent build `7b684f1` |
+|---|---:|---:|---:|
+| Mixed decode, tokens/s | 60.30 | 59.78 | 60.64 |
+| Code prefill, tokens/s | 1,270.30 | 1,271.05 | 1,269.39 |
+| Tool prefill, tokens/s | 1,318.49 | 1,329.28 | 1,317.69 |
+| Mixed service CPU, logical cores | 15.33 | 15.30 | 15.34 |
+| Warm new chat median | 179.6 ms | — | 176.7 ms |
+| Warm follow-up median | 207.2 ms | — | 214.4 ms |
+
+The published column pools two passes. The fresh control and development build each ran one pass. The latter used `REDGUM_CONCURRENT=1 REDGUM_PROFILE_TIME=1 REDGUM_ADAPTIVE=1`. All 35 mixed responses matched v0.2.0 in text, token counts and finish reason. All 11 code and tool responses matched including the untimed warm-up. All six quality checks passed. The 52 records for fixed and varied chat matched the corresponding v0.2.0 results, tool calls and token counts. Of those, 20 new turns and 24 follow-ups are timed in the table. Comparing the same number of turns from v0.2.0 gives 179.6 and 209.2 ms. The follow-up p95 rose from 272.7 to 290.2 ms on that subset. Both development medians meet the original latency targets. The follow-up slowdown still warrants a repeat.
+
+### Replaying the eight cold requests
+
+The included [release reference](../tests/release_cases.json) records v0.2.0 timings and SHA-256 digests of inputs and answers. The [runner](../tests/bench_release.py) reads the source tree at `3314648` using Git, so that commit must be available locally. It reconstructs the same code and prose prompts with the model tokenizer. The revision field identifies the **input tree**. Supply the running worker revision separately. With one worker on loopback port 18081, no other traffic and the tokenizer environment loaded, use a new output directory for each run.
+
+```sh
+python3 -B tests/bench_release.py "$REDGUM_TOKENIZER" "$run" --worker "$worker_revision_and_flags"
+python3 -B tests/check_release.py "$run"
+python3 -B tests/check_release.py "$fresh_control" "$run"
+```
+
+The first comparison uses the bundled release results. The second uses a separate rerun of v0.2.0. The checker requires the same eight cases in order, no prefix hits, 256 generated tokens per case, a length stop and identical input and answer hashes. It recomputes rates from elapsed times. Exit 2 indicates invalid data or a correctness mismatch. Exit 1 flags any slower per-case or combined prefill, decode, first visible text or wall time. Exit 0 means all checks passed for that pair. A timing flag calls for investigation. A single pass cannot distinguish a small engine regression from run-to-run variation. Compare the release to itself as a control, alternate run order and match worker warm-up, client traffic and machine conditions before signing off. Never discard an output mismatch as timing noise.
+
+### What the release check found
+
+The original release run, a fresh v0.2.0 run and the development run replayed identical token IDs in the same order with prefix caching disabled. Each case generated 256 tokens. Both reruns matched the original answer bytes and stop reasons on every case. These comparisons are separate from the shorter mixed suite.
+
+| Eight cold cases | Original v0.2.0 | Fresh v0.2.0 | Concurrent build |
+|---|---:|---:|---:|
+| Pooled prefill, tokens/s | 1,112.67 | 1,106.73 | 1,107.77 |
+| Pooled decode, tokens/s | 50.55 | 50.38 | 51.29 |
+| Mean first visible text, s | 98.04 | 98.57 | 98.49 |
+| Summed client wall time, s | 824.77 | 829.03 | 827.83 |
+
+Compared with the original release run, generation improved by 1.46% but prefill fell by 0.44% and wall time rose by 0.37%. The fresh release itself took 0.52% longer than the original. Against this fresh control the concurrent build had 0.09% faster prefill, 1.82% faster decode and 0.15% less wall time. The first 9K code request on the freshly loaded release worker spent 2.14 s restoring the draft workspace, versus 0.08 s on the already exercised development worker. The full table includes this difference. As a sensitivity check only, the final seven requests took 815.22 s on the fresh release and 816.40 s on the development worker. Neither comparison establishes zero regression.
+
+| Input and task | Fresh v0.2.0 wall, s | Concurrent wall, s | Fresh v0.2.0 decode, tokens/s | Concurrent decode, tokens/s |
+|---|---:|---:|---:|---:|
+| 9,216 code | 13.81 | 11.42 | 59.21 | 65.38 |
+| 9,216 prose | 12.84 | 12.74 | 45.30 | 46.52 |
+| 36,864 prose | 34.09 | 33.70 | 50.53 | 50.49 |
+| 36,864 code | 33.16 | 32.68 | 56.79 | 57.83 |
+| 128,000 code | 107.72 | 108.45 | 63.37 | 62.51 |
+| 128,000 prose | 110.54 | 110.99 | 39.88 | 40.07 |
+| 261,888 prose | 258.88 | 259.87 | 43.41 | 42.39 |
+| 261,888 code | 258.00 | 257.97 | 53.91 | 57.05 |
+
+The logs show repeated setup when the worker yields between prompt chunks. For 128K code, the time from entering the prompt function through workspace reservation totalled 310 ms across eight slices, compared with 31 ms for one call on the fresh release. For 256K prose it totalled 612 ms across sixteen slices versus 23 ms. This interval includes memory checks and other work before saving. The final restore took about 720 ms on both builds. Neither run logged an SSD temperature pause.
+
+Before release, test whether the worker can keep an unchanged workspace layout across consecutive slices of the same request. Retain memory and temperature checks and invalidate the layout on a context switch, cancellation, changed size or draft use. Recheck follow-up latency separately. Repeat cold prompts with matched warm-up and both worker orders. Revalidate the four-client cancellation, prefix, sampling, image and rolling tests after any change. Keep this branch experimental while slowdowns remain unresolved.
 
 ## Timing
 
@@ -79,7 +147,7 @@ The fastest of eight placement trials split the four clients into two pairs. Whi
 | Paired, 6 and 9, longer history | 68.11 | 17.03 | 26.91 |
 | Paired, promotions disabled during batches | 61.95 | 15.47 | 27.98 |
 
-Two more independent runs of the fastest configuration measured 67.98 and 68.14 tokens/s. All 40 replies in these ten runs matched v0.2.0. The joint rate averaged 68.08 tokens/s, about 17.02 per client or **28.4% of the goal**. With intervening prompts included the group rate was about 63.2. End to end it was 61.7. CPU figures use the worker service's CPU time divided by elapsed wall time, including prompts. Increasing the decay from 0.98 to 0.995 cut moves from about 11,550 to 5,800 per four-client run. Permanent hits remained around 64%.
+Two more independent runs of the fastest configuration measured 67.98 and 68.14 tokens/s. All 40 replies in these ten runs matched v0.2.0. The joint rate averaged 68.08 tokens/s, about 17.02 per client or **28.4% of the original four-client target**. With intervening prompts included the group rate was about 63.2. End to end it was 61.7. CPU figures use the worker service's CPU time divided by elapsed wall time, including prompts. Increasing the decay from 0.98 to 0.995 cut moves from about 11,550 to 5,800 per four-client run. Permanent hits remained around 64%.
 
 ### Context capacity and latency
 
@@ -134,6 +202,22 @@ All 70 mixed answers, token counts and stop reasons matched the original control
 The first attempt after four long requests showed a repeatable regression to 59.03 and 58.95 tokens/s. Completed requests with prompt caching disabled kept unused ranges reserved, preventing 76 of the 129 temporary expert slots per GPU from being used. Releasing those ranges and retaining only live checkpoints restored all 129 slots. The no-cache test exercises four simultaneous clients switching caching off and on. There were no stale hits in the corrected build.
 
 With four arrivals 200 ms apart, two runs of the same build delivered 67.32 and 67.71 joint tokens/s using 26.96 CPU cores. All eight replies matched. The four 64K sessions again returned identical text and reached 63.71 joint tokens/s. A repeat of the warm four-client test gave 61 ms for an identical prompt, 599 ms for a follow-up, 431 ms opening a branch and 413 ms on return. All 32 answers passed. The single-user latency targets are met on this sample. Simultaneous follow-ups still need improvement.
+
+### A rolling queue of 35 requests
+
+In this test the next waiting request immediately replaces a finished one, up to four at a time. The queue uses the release suite in its original order, including two 31,744-token inputs, 89,089 prompt tokens in total and 12,992 output tokens. The original 35-task fixture is local. The four included synthetic prompts can be cycled with the same harness. They do not reproduce the long-prompt mix.
+
+| Scheduler | Total wall | Output tokens/s including prompts | Four decoding together, tokens/s | Median / p95 TTFT | Worst TTFT | Max stream gap | CPU cores |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Initial 1K slices | 530.3 s | 24.50 | 64.52 | 1.44 / 29.90 s | 197.44 s | 8.31 s | 12.69 |
+| Fixed bursts, 4K slices | 326.9 s | 39.74 | 64.93 | 1.09 / 32.43 s | 71.85 s | 6.13 s | 18.68 |
+| Adaptive bursts and priority | 345.4 s | 37.61 | 64.90 | 1.05 / 11.74 s | 96.14 s | 5.59 s | 17.92 |
+
+Each schedule ran once with 35/35 exact matches. Arrival order and the pairing of requests depend on completion times. The p95 is the observation at zero-based index `round((n-1)*0.95)`, the third longest wait here. The four-decoder column pools only intervals between the first and last token groups of four overlapping requests. The end-to-end column includes time waiting behind new prompts. For comparison, a fresh v0.2.0 serial run delivered about 40.7 output tokens/s end to end using the suite runner's wall time. Serving four clients at once improved overlap but did not increase end-to-end throughput on this prompt-heavy mix.
+
+The default for concurrent operation uses slices up to 4,096 tokens during generation and gives active streams up to twelve group turns between pieces of a longer prompt. With no active decoder, the scheduler still permits 16,384 tokens per slice. On this host, processing a 4K prompt as four 1K pieces took about 14 s, compared with about 5 s in one piece. The extra launches and expert transfers consumed more time than they saved. The slowest visible stream across the queue improved from 0.96 to 6.49 tokens/s.
+
+For a latency experiment set `REDGUM_ADAPTIVE=1` with `REDGUM_CONCURRENT=1`. The scheduler budgets 18% of the last slice's elapsed time for decoding, up to one second or 32 group turns, checked between groups. It can also favour a brief new request and let an older, partly read prompt advance ahead of another long one. After four deferrals that older-read preference yields. Equal cold starts retain the same rotation. This reduced p95 in the test but the slowest stream fell to 2.90 tokens/s and the longest wait for first text increased. Keep this option off for the default throughput comparison.
 
 ## What limits the four-client rate?
 
