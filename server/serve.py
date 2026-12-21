@@ -88,9 +88,9 @@ class Worker:
         if self.reader.readline()!='ready\n':
             self.close()
             raise RuntimeError('Inference worker failed during loading')
-        if os.environ.get("REDGUM_CONCURRENT") is not None:
+        if os.environ.get("REDGUM_CONCURRENT")=="1":
             from scheduler import Scheduler
-            capacity=MAX_CTX*(2 if "REDGUM_DOUBLE_HISTORY" in os.environ else 1)
+            capacity=MAX_CTX*(2 if os.environ.get("REDGUM_DOUBLE_HISTORY")=="1" else 1)
             self.scheduler=Scheduler(self.proc,self.reader,capacity)
 
     def close(self):

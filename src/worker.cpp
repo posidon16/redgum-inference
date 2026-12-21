@@ -511,7 +511,7 @@ int main(int argc,char** argv)try{
     bool after_suite=false;
     size_t boundary=0;
     std::unique_ptr<Sequences> streams;
-    if(std::getenv("REDGUM_CONCURRENT")){
+    if(enabled_option("REDGUM_CONCURRENT")){
         require(verifier && prefix && known && reuse,"concurrent profile");
         streams=std::make_unique<Sequences>(run,*verifier,known.get(),std::move(prefix));
     }

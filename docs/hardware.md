@@ -65,11 +65,17 @@ The model and draft cache use `O_DIRECT`. Reserve at least 7 GiB for the cache u
 
 Multiple editors can submit work to the same adapter. [The adapter](../server/adapter.py) admits four simultaneous POSTs across the supported APIs, including token counting. Additional requests get HTTP 429. Clients should back off and retry. There is no guarantee of first-in, first-out scheduling.
 
-[The frontend](../server/serve.py) holds a lock from the start of each generation through its final timing record. One stream can therefore keep three other requests waiting. The 256K limit applies to a single request's combined input and output. A conversation switch may replace the current [attention history](../src/prefix_cache.hpp).
+The original [worker frontend](../server/serve.py) serializes generation through the final timing record. On the development branch you can start the experimental scheduler using the same native model and tokenizer environment as the README.
 
-True simultaneous generation is possible in principle. A second worker would duplicate allocations where we measured just 329 MiB and 499 MiB of free VRAM. A better experiment would share weights, give each active conversation its own attention and draft state, and schedule small chunks of prompt processing between generation steps. Start with two 32K contexts and compare per-user latency, total throughput, cache isolation and memory use against two sequential requests. Redgum has no switch for this today.
+```sh
+REDGUM_CONCURRENT=1 scripts/serve.sh worker
+```
 
-[Concurrency tests](../tests/test_concurrency.py) exercise the admission limit and worker lock with a simulated pipe. The published performance numbers all use one active generation.
+The scheduler admits up to four clients, each with its own token history, attention state and generator. A single request can use 262,144 positions. Prompt and maximum output count towards the reservation. The default pool can hold four reservations of 65,536 positions, two of 131,072 or a mixture that fits. Set realistic output limits. Large limits can cause another request to wait even if the output turns out to be short. Allocations are contiguous with 128-position alignment, so fragmentation can also cause a wait.
+
+To test a larger aggregate pool on the native profile, set both `REDGUM_CONCURRENT=1` and `REDGUM_DOUBLE_HISTORY=1` when starting the worker. This adds 800 MiB per GPU and moves 64 experts into host RAM, about 1.09 GiB across both ranks. It retains the same maximum per request. Check host and device memory before trying it. The default pool leaves more headroom.
+
+See [concurrent benchmarks and limitations](concurrency.md), [the original admission checks](../tests/test_concurrency.py) and [scheduler tests](../tests/test_streams.py). The release results in the README use a single active generation.
 
 ## Further checks
 

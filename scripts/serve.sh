@@ -33,5 +33,10 @@ else
     source profiles/dual-r9700.sh
     slots=2464
 fi
+if [[ ${REDGUM_CONCURRENT:-} == 1 && ${REDGUM_DOUBLE_HISTORY:-} == 1 ]]; then
+    # Trade 64 hot experts for a second 256K of aggregate history.
+    # The rest comes from measured free VRAM on each rank.
+    slots=$((slots-64))
+fi
 exec "$python" -u server/serve.py "$REDGUM_MODEL" --folder "$REDGUM_TOKENIZER" \
     --workers 28 --slots "$slots" --port 18081

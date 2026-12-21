@@ -48,7 +48,7 @@ A Python server handles the client APIs. A C++20 worker runs the model using CPU
 3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,384 routed experts live on the GPUs and 12,976 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation.
 4. **Generate the reply.** During greedy decoding, [DSpark](src/draft_policy.hpp) can propose up to five tokens ahead. The [main model](src/block_trial.hpp) checks them together and keeps the matching sequence. With a nonzero temperature, the main model samples directly. The server streams text and tool calls back to the client.
 
-Several clients can connect, but the worker generates **one reply at a time**. The adapter accepts up to four simultaneous POST requests. Further requests receive HTTP 429 until a slot opens. See [concurrency](docs/hardware.md#concurrency).
+The v0.2.0 worker generates one reply at a time. This development branch adds [experimental concurrent inference](docs/concurrency.md) for up to four independent clients sharing one model. Set `REDGUM_CONCURRENT=1` before starting the worker to try it. The adapter accepts four simultaneous POST requests and returns HTTP 429 when all four are busy.
 
 ## How to build it
 

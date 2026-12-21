@@ -133,7 +133,7 @@ class PrefixCache {
     int preview_rows=0,preview_end=0;
     int saved_rows=0;
     void park(){
-        int minimum=std::getenv("REDGUM_CONCURRENT")?32:96;
+        int minimum=enabled_option("REDGUM_CONCURRENT")?32:96;
         if(!anchor || int(history.size())-saved_rows<anchor+minimum || history.size()>32768)return;
         if(Guard::kb("MemAvailable:")*1024<14*GiB+300*1024*1024)return;
         int last=0,prompt=0;
@@ -204,7 +204,7 @@ public:
             common=std::mismatch(history.begin(),history.end(),ids.begin(),ids.end()).first-history.begin();
             hit=std::find_if(marks.data(),marks.data()+marks.size(),[&](auto& m){return m.n==depth;});
             require(hit!=marks.data()+marks.size(),"restore branch depth");
-        }else if(std::getenv("REDGUM_CONCURRENT") && !image_end && hit && anchor>=2048 &&
+        }else if(enabled_option("REDGUM_CONCURRENT") && !image_end && hit && anchor>=2048 &&
                  depth==anchor && length>anchor && length-anchor<=128 &&
                  int(history.size())>length+12 && int(history.size())-anchor<=4096){
             // A short side question shares the saved tool prefix. Preserve

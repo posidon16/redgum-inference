@@ -6,6 +6,7 @@
 #include <memory>
 #include <atomic>
 #include <cstdio>
+#include <string_view>
 
 #ifdef FLASH_PEER_PUSH
 namespace ds {
@@ -61,8 +62,12 @@ struct Arena {
 };
 // Only the aggregate storage grows. Kernel indices, masks, positions and
 // single-request limits remain bounded by the original 256K geometry.
+inline bool enabled_option(const char* name){
+    auto setting=std::getenv(name);
+    return setting && std::string_view(setting)=="1";
+}
 inline int history_capacity(){
-    if(std::getenv("REDGUM_CONCURRENT") && std::getenv("REDGUM_DOUBLE_HISTORY"))
+    if(enabled_option("REDGUM_CONCURRENT") && enabled_option("REDGUM_DOUBLE_HISTORY"))
         return 2*flash256::capacity;
     return flash256::capacity;
 }
