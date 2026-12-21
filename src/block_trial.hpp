@@ -3,6 +3,7 @@
 #include "verify_device.hpp"
 #include <span>
 #include "assist.hpp"
+#include "expert_reads.hpp"
 
 namespace flash {
 // Grouped greedy verification. Run all positions through a layer
@@ -22,6 +23,8 @@ template<int Max> class BlockTrial {
         float* scores;
         verify::Peak *peaks,*published_peaks;
     } side[2]{};
+    ds::State* estimated=nullptr;
+    float *read_scores=nullptr,*score_device=nullptr;
     template<class T> static T* map(T* p){
         void* q=nullptr;HIP_OK(hipHostGetDevicePointer(&q,p,0));
         return static_cast<T*>(q);
@@ -118,6 +121,12 @@ public:
     std::unique_ptr<Assist::Lane> buffers[2];
     void stage_weights(){
         for(int r=0;r<2;r++)buffers[r]=std::make_unique<Assist::Lane>(*run.c[r]);
+        if(!std::getenv("REDGUM_NO_EXPERT_READAHEAD")){
+            Card& d=*run.c[1];d.select();
+            estimated=d.allocate<ds::State>(ExpertReads::max_rows);
+            read_scores=d.pinned<float>(experts*ExpertReads::max_rows);
+            score_device=map(read_scores);
+        }
     }
     // Only the coordinator updates these estimates, between rank tasks.
     // A prediction changes when CPU workers wake, never which rows run.
@@ -294,6 +303,9 @@ public:
         int prepared=-1;
         const bool overlap=version==13 && draft_schedule && run.reader && n>=2 && n<=4;
         gram_blocks+=overlap;
+        ExpertReads reads;
+        const bool anticipate=sampled_draft && overlap && pack.empty() && balance && assist_store &&
+                              estimated && run.cpu[0]->supports_partial() && run.cpu[1]->supports_partial();
         if(n>=split_min && pack.empty())stagger(n,source);
         else if(pipeline && n==4 && pack.size()==4)stagger(n,source,pack);
         else for(int l=0;l<layers;l++){
@@ -357,6 +369,7 @@ public:
             },false);
             run.both([&](int r){
                 Card& d=*run.c[r];Side& a=side[r];
+                if(reads.count)run.cpu[r]->read_ahead(reads.count,reads.weights[r]);
                 run.watch.ranks[r].set("attention_wait");
                 d.await_peer(*run.c[1-r],0);
                 run.watch.ranks[r].set("route");
@@ -371,6 +384,7 @@ public:
                 // attention finishes. The existing route completion check
                 // protects the host buffer on every path.
                 if(balance && draft_schedule){
+                    if(anticipate)std::this_thread::sleep_for(std::chrono::microseconds(85));
                     HIP_OK(hipEventSynchronize(d.announced[0]));
                 }else if(balance && predicted>65){
                     auto when=begin_layer+std::chrono::microseconds(int(predicted)-65);
@@ -434,6 +448,17 @@ public:
                 cost.nonempty+=unique>0;
                 cost.distinct+=unique;
             }
+            // The rank pair has copied the pointers for this layer.
+            // Only predict the next one if CPU work can cover the cost.
+            reads.count=0;
+            bool estimate=false;
+            if constexpr(requires{source.plan_reads(reads,*assist_store,l,n,read_scores);}){
+                if(anticipate && l>=4 && l+1<layers && run.c[1]->layer[l+1].router_mode==3){
+                    int jobs=0;
+                    for(int t=0;t<n;t++)jobs+=plans[t].count;
+                    estimate=jobs>=2;
+                }
+            }
             // Use a transfer or a long CPU job to hide the projection.
             // Layer 1 owns the scratch until it is consumed. Only consider
             // layer 14 from layer 2 onwards. Never wait for storage here.
@@ -477,6 +502,10 @@ public:
                     at=n;
                 }else submit();
                 extra.begin(r);
+                if(r==1 && estimate){
+                    verify::estimate_experts(a.state,estimated,n,d.layer[l+1],score_device,d.stream);
+                    HIP_OK(hipEventRecord(buffers[r]->prediction,d.stream));
+                }
                 if(version>=2){
                     verify::Group g{};
                     g.state=a.state;
@@ -501,9 +530,20 @@ public:
                 if(rows){
                     // Let the OS use both producer cores during larger
                     // jobs. Always wait for completion before gathering.
-                    if(balance && rows>=2)
+                    if(anticipate){
+                        int delay=35+84*(rows-1)+(first==hidden?15*rows:0);
+                        std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                    }else if(balance && rows>=2)
                         std::this_thread::sleep_for(std::chrono::microseconds(70*(rows-1)));
                     if(first<hidden)extra.finish_partial(r,d,a.state,host,tail);
+                    if constexpr(requires{source.plan_reads(reads,*assist_store,l,n,read_scores);}){
+                        if(r==1 && estimate){
+                            // Read the snapshot without reserving or promoting any
+                            // slots. run.both joins before either rank uses reads.
+                            HIP_OK(hipEventSynchronize(buffers[r]->prediction));
+                            source.plan_reads(reads,*assist_store,l+1,n,read_scores);
+                        }
+                    }
                     host.drain();
                     int row=0;
                     if(!direct_rows)for(int t=0;t<n;t++)for(int i=0;i<plans[t].count;i++)

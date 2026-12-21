@@ -35,6 +35,7 @@ struct Partial {
 void finish_partial(ds::State*,Partial,const uint8_t*,const ds::U*,ds::Stream);
 void gather_partial(ds::State*,int,Masks,const ds::U*,int,ds::Stream);
 void join(ds::State*,const ds::State*,int,ds::Stream);
+void estimate_experts(const ds::State*,ds::State*,int,const ds::Layer&,float*,ds::Stream);
 // Set once before concurrent dispatch or at an idle diagnostic boundary.
 void specialize(bool);
 void specialize_links(bool);

@@ -14,18 +14,20 @@ struct Assist {
         Arena tx;
         u8* buf;
         u16 *gate_host,*gate_device;
-        hipEvent_t ready{},used{};
+        hipEvent_t ready{},used{},prediction{};
         bool reuse=false;
         explicit Lane(Card& d):tx(d.card){
             buf=d.allocate<u8>(cap*Resident::stride);
             gate_host=tx.pinned<u16>(3*mid);
             gate_device=tx.allocate<u16>(3*mid);
             HIP_OK(hipEventCreateWithFlags(&ready,hipEventDisableTiming));
+            HIP_OK(hipEventCreateWithFlags(&prediction,hipEventDisableTiming));
             HIP_OK(hipEventCreateWithFlags(&used,hipEventDisableTiming));
         }
         ~Lane(){
             (void)hipSetDevice(tx.card);
             (void)hipStreamSynchronize(tx.stream);
+            (void)hipEventDestroy(prediction);
             (void)hipEventDestroy(ready);(void)hipEventDestroy(used);
         }
     };

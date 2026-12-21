@@ -84,6 +84,8 @@ public:
         if(slot<0 || slot>=size())throw std::runtime_error("inactive assist address");
         return dev[r][slot];
     }
+    // A prediction must not update hit counters, clocks or eviction order.
+    bool present(int id)const{return where[id]>=0;}
     int lookup(int id){
         int slot=where[id];
         if(slot>=0){stamp[slot]=clock;++hits;}

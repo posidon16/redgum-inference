@@ -31,6 +31,9 @@ class ServiceBlock {
             hits[t][l]=p.local;
             return p;
         }
+        void plan_reads(ExpertReads& reads,const AssistStore& cache,int layer,int rows,const float* scores)const{
+            reads.select(source,cache,layer,rows,scores);
+        }
         void publish(Runner& run,int keep,unsigned mask=~0u){
             for(int t=0;t<keep;t++)if(mask&(1u<<t))for(int l=0;l<layers;l++){
                 auto plan=source.prepare(run,l,routes[t][l],ready[l]);

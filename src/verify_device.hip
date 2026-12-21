@@ -130,6 +130,8 @@ template<class T> __global__ void score_rows(State* a,const T* w,int n){
     }
 }
 #include "verify_router.inc"
+#include "estimate.inc"
+
 template<bool fast> __global__ void choices(State* a,const float* bias,ds::Post* post){
     a+=blockIdx.x;
     ds::choose_body<fast>(a->score,&a->work.route,bias,a->work.x,post+blockIdx.x);
