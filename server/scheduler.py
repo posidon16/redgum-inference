@@ -204,6 +204,8 @@ class Scheduler:
                     # full prompt chunk when no stream needs a decode turn.
                     chunk = self._chunk(job)
                     group = self._batch(job)
+                    if not job.count and not job.warm and job.remaining >= 256:
+                        self._yield_after_prompt()
                     self.previous = job
                 if len(group) > 1:
                     print("group", len(group), max(len(group), self.rows), *(x.slot for x in group), *self.policy,
@@ -228,9 +230,22 @@ class Scheduler:
                 self.wake.notify_all()
             raise
 
+    def _yield_after_prompt(self):
+        # A large prompt slice can take seconds. Let existing streams emit
+        # a group before another prompt slice, preserving order within both
+        # sets. The current slice is already selected and cannot be displaced.
+        decoders = [x for x in self.live if x.count]
+        if decoders:
+            self.live = deque(decoders + [x for x in self.live if not x.count])
+
     def _chunk(self, job):
         if any(x.count for x in self.live if x is not job):
-            return 1024
+            # Routed weight uploads dominate short cold slices. On the
+            # reference machine four 1K slices take almost three times
+            # as long as one 4K slice. Balance a short final remainder.
+            if 4096 < job.remaining < 8192:
+                return (job.remaining+255)//256*128
+            return 4096
         # Similar long prompts can finish together. If one starts decoding
         # now, its peers pay for many small prompt launches and it sees
         # long gaps. Finish the bulk of each before any final short tail.

@@ -173,9 +173,23 @@ class Streams(unittest.TestCase):
         a.remaining = 256
         self.assertEqual(Scheduler._chunk(owner, b), 15616)
         a.count = 1
-        self.assertEqual(Scheduler._chunk(owner, b), 1024)
+        self.assertEqual(Scheduler._chunk(owner, b), 4096)
+        b.remaining = 4097
+        self.assertEqual(Scheduler._chunk(owner, b), 2176)
+        b.remaining = 6144
+        self.assertEqual(Scheduler._chunk(owner, b), 3072)
         owner.live = [b]
         self.assertEqual(Scheduler._chunk(owner, b), 16384)
+
+    def test_active_decoders_turn_between_prompt_slices(self):
+        a, b, c, d = [job(16384) for _ in range(4)]
+        c.count, d.count = 7, 2
+        owner = SimpleNamespace(live=deque([b, c, d, a]), batch=4)
+        Scheduler._yield_after_prompt(owner)
+        self.assertEqual(list(owner.live), [c, d, b, a])
+        owner.live.rotate(-1)
+        self.assertEqual(Scheduler._batch(owner, c), [c, d])
+        self.assertEqual(list(owner.live), [b, a, c, d])
 
     def test_mixed_batch(self):
         first, second, third = job(64), job(64), job(64)
