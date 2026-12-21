@@ -16,12 +16,18 @@
 #include "../tests/adaptive.hpp"
 #include "../tests/attention_speed.hpp"
 #include "../tests/graph_probe.hpp"
+#include "sample_blocks.hpp"
 #include <random>
 #include <iostream>
 using namespace flash;
 using Clock=std::chrono::steady_clock;
 int sample_logits(const float* left,const float* right,int best,float temp,float top_p,std::mt19937_64& rng){
     if(temp==0)return best;
+    const double draw=std::generate_canonical<double,53>(rng);
+    if(top_p==1){
+        int token=sampled::locate(left,right,best,temp,draw);
+        if(token>=0)return token;
+    }
     constexpr int n=129280;
     auto value=[&](int i){return i<64640?left[i]:right[i-64640];};
     double high=value(best);
@@ -29,7 +35,7 @@ int sample_logits(const float* left,const float* right,int best,float temp,float
     double z=0;
     for(int i=0;i<n;i++)z+=(p[i]=std::exp((value(i)-high)/temp));
     if(top_p==1){
-        double u=std::generate_canonical<double,53>(rng)*z;
+        double u=draw*z;
         for(int i=0;i<n;i++)if((u-=p[i])<0)return i;
         return n-1;
     }
@@ -47,7 +53,7 @@ int sample_logits(const float* left,const float* right,int best,float temp,float
         }
         z=sum;
     }
-    double u=std::generate_canonical<double,53>(rng)*z;
+    double u=draw*z;
     for(int i=0;i<end;i++)if((u-=p[ids[i]])<0)return ids[i];
     return ids[end-1];
 }
