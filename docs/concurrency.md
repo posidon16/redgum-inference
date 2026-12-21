@@ -15,6 +15,7 @@ python3 -B tests/bench_continuous.py tests/concurrent_cases.json rolling.jsonl -
 python3 -B tests/bench_sampling.py sampled.jsonl
 python3 -B tests/check_isolation.py
 python3 -B tests/check_prefill_cancel.py
+python3 -B tests/check_prefix_release.py
 python3 -B tests/bench_sessions.py warm.jsonl
 python3 -B tests/vision_concurrent.py
 python3 -B tests/bench_budget.py "$REDGUM_TOKENIZER" budget.json --width 4 --extent 65536
@@ -37,6 +38,12 @@ One coordinator owns the child process. HTTP threads enqueue and consume bounded
 The verifier packs up to six rows. Each client supplies one anchor, then optional draft tokens. Engram addresses come from each row's own causal history. Embedding, dense projection, routing, shared experts and output projection can run across the batch. Window and compressed KV addresses are relative to each segment. Rollback saves and acceptance decisions are independent. Only committed rows update the placement policy or become visible to the next draft. A single request can resume using the same attention state after another client finishes.
 
 The scheduling choices draw on [vLLM's decode priority and chunked prefill](https://docs.vllm.ai/en/stable/configuration/optimization/), [Sarathi-Serve](https://arxiv.org/abs/2403.02310), [SGLang's prefix reuse](https://arxiv.org/abs/2312.07104) and [llama.cpp's slots](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README-dev.md). The EPYC host executes routed experts on the critical path here. The public designs do not establish attainable rates for this machine. Redgum keeps prompt chunks and tentative draft rows in separate transactions.
+
+### Other hybrid engines
+
+[Project Maya's DeepSeek scheduler](https://github.com/mw00/project-maya/blob/51748ca0ee993e970e7dd15f06bbac624531e102/src/ds4/ds4_main.cpp#L2377-L2455) can vary the number of long prompts taking turns, let short reads go first and allocate time to existing decoders between prompt pieces. Its [drafting decision](https://github.com/mw00/project-maya/blob/51748ca0ee993e970e7dd15f06bbac624531e102/src/ds4/ds4_main.cpp#L2952-L2969) also considers whether the proposed rows fit together. A [multi-user field report](https://github.com/mw00/project-maya/issues/437) found better scaling from drafting at two clients than four. The machine, model build and software revisions differ from this test.
+
+[Radiance's scheduler](https://codeberg.org/StillDeadcode/radiance/src/commit/127f164786e107d2c93c7021d9711db1c06a4a43/core/sched/scheduler.cpp#L2100-L2126) can estimate how many decode rounds fit into a fraction of a prompt step based on measured durations. Redgum's optional scheduling experiment instead sets a deadline after an individual prompt slice. [Saber](https://github.com/GGZ14/saber-engine) illustrates how to measure concurrency and first-token latency separately. [DeepInfer](https://github.com/deepseek-ai/DeepInfer/blob/main/doc/inference_deployment_qa.md) uses expert parallelism at cluster scale. None of those published rates are controls for this pair of cards. The comparisons here use Redgum on the same host.
 
 ## Measurements on HomeOne, 21 December 2026
 
