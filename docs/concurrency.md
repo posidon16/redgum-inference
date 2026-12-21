@@ -4,7 +4,7 @@ This is development work on top of v0.2.0 (`3314648`). The four-client target is
 
 ## Reproducing the comparison
 
-Use one loopback worker at a time, with the native profile, 28 host workers and 2,384 permanent GPU expert slots. Keep the same user, machine, cooling and power settings. Turn on the experimental scheduler with `REDGUM_CONCURRENT=1`. Leave that variable unset for the original protocol. The scheduler defaults to four clients and target-only batches when multiple greedy clients are active. Set `REDGUM_BATCH_ROWS=6` for combined speculative batches or `REDGUM_BATCH_CLIENTS=1` for interleaving. A row budget of zero uses only already-issued target tokens when more than one client shares the verifier. Single-client greedy requests retain the usual DSpark path. Sampling retains the single-row target path and a per-request random generator.
+Use one loopback worker at a time, with the native profile, 28 host workers and 2,384 permanent GPU expert slots. Keep the same user, machine, cooling and power settings. Turn on the experimental scheduler with `REDGUM_CONCURRENT=1`. Leave that variable unset for the original protocol. The scheduler defaults to four clients and target-only batches when multiple clients are active. Set `REDGUM_BATCH_ROWS=6` for combined speculative batches or `REDGUM_BATCH_CLIENTS=1` for interleaving. A row budget of zero uses only already-issued target tokens when more than one client shares the verifier. Single-client greedy requests retain the usual DSpark path. Sampled clients always draw from the full target distribution using private random generators. In a mixed batch the verifier returns full scores, takes one known input row for each sampled client and allows drafts only for greedy clients.
 
 For a local benchmark only, set `REDGUM_PROFILE_TIME=1` before starting the concurrent worker to expose monotonic timestamps of verified output groups. Leave it unset on a public-facing endpoint. Run the following with the worker listening on loopback.
 
@@ -12,6 +12,7 @@ For a local benchmark only, set `REDGUM_PROFILE_TIME=1` before starting the conc
 python3 -B -m unittest discover -s tests
 python3 -B tests/bench_concurrent.py tests/concurrent_cases.json results.jsonl --check-reference
 python3 -B tests/bench_continuous.py tests/concurrent_cases.json rolling.jsonl --cycles 3
+python3 -B tests/bench_sampling.py sampled.jsonl
 python3 -B tests/check_isolation.py
 python3 -B tests/check_prefill_cancel.py
 python3 -B tests/bench_sessions.py warm.jsonl
@@ -88,6 +89,25 @@ All expected words matched. The double pool used 2,320 permanent expert slots an
 
 With the larger pool and aligned room for conversation growth, all 32 chat answers passed. Median first text improved to 115 ms on identical repeats, 535 ms on follow-ups, 434 ms on branches and 1,403 ms on return. An appended turn still depended on how many tokens we had to replay. Long prompts also competed with active decoders. The next revision rotates the initial 16,384-token prompt slices, uses 1,024-token slices alongside decoding and protects the overlapping suffix of short side questions.
 
+### Verification on the combined build
+
+The opt-in build at `3ebe896` ran the 512-token comparison with its default scheduler. A single TypeScript request measured 55.78 tokens/s. The two-client joint rate was 55.25 (27.63 each), three reached 60.77 (20.23–20.27 each), and four reached 67.68 (16.91–16.95 each). All ten answers matched the release. The TypeScript request alone is a different workload from the mixed single-user suite.
+
+A separate test used temperature 0.75, top-p 0.95, four distinct seeds and 256 output tokens per client. Interleaving delivered 27.41 joint tokens/s. Packing full target scores delivered 60.10 joint tokens/s, 15.03 each. Each concurrent reply matched its isolated seeded response, including length and finish reason. A mixed greedy and sampled test also matched through two disconnects and subsequent reuse. The screenshot test returned the expected identifiers for three groups of four requests. Chat Completions, Responses, Messages, tools, streaming and nine malformed requests passed the SDK checks.
+
+All 32 answers in the four-client warm chat test were correct. Median first text was 134 ms on identical repeats, 506 ms for follow-ups, 428 ms opening another branch and 407 ms when resuming. Follow-ups missed the 500 ms target. Cancelling a streaming request during a 262,144-position prefill let the next short request finish in 9.51 s, down from 18.93 s with the previous heartbeat interval. Cancellation is observed between chunks. Nonstreaming requests have no SSE heartbeat.
+
+### Sustained generation at four 64K contexts
+
+Each client sent 65,024 tokens of synthetic build logs followed by a different writing task, then generated the full 512 tokens. The four answers were byte-identical across the two schedules. All rates are combined tokens/s except the slowest stream, which measures one client from its own first text to completion.
+
+| Schedule | First to last TTFT | Prompt | Joint decode | Group decode | Slowest stream | Total wall |
+|---|---:|---:|---:|---:|---:|---:|
+| Short prompt slices as soon as anyone starts decoding | 127.75–265.59 s | 979 | 62.82 | 12.07 | 3.06 | 297.12 s |
+| Finish the bulk of similar long prompts together | 173.98–179.69 s | 1,447 | 63.06 | 53.67 | 13.42 | 212.07 s |
+
+When several long prompts approach the end together, the scheduler leaves 256–383 positions of input for each final slice. This avoids switching the rest of the group to many small prompt launches. The earliest first token arrived 46 seconds later. The last arrived 86 seconds sooner. During 32.37 seconds of simultaneous decoding the clients achieved 15.76–15.79 tokens/s each. The largest gap between verified output groups was still 5.80 seconds. These are single runs on repetitive inputs. The rates do not predict throughput for four independent repositories.
+
 ## What limits the four-client rate?
 
 The packed target can execute several clients' dense projections together. The selected experts are harder to share. With 74b9515, the mean four-anchor step across 603 samples took 16.99 ms up to routing, 47.46 ms in the expert phase, 0.91 ms for the output head and 0.10 ms for inputs. These are host intervals and include overlapping work. Of 243.60 host assignments left per four anchors after redirection, 243.46 had distinct weights within their layer.
@@ -103,3 +123,7 @@ python3 tools/route_ceiling.py "$trace" --begin "$((end-2040*640))" --end "$end"
 ```
 
 Replay grants a free initial cache, perfect future knowledge, free bypass and one load per missing expert across each four-token group. It ignores the draft, dense layers, shared experts, writes, routing, transfers and compute. The same trace costs at least 0.697 GB per target token in this model with 2,560 whole expert slots. Sustaining 240 tokens/s would need 167 GB/s, above the 153.6 GB/s nominal for eight DDR4-2400 channels. A hypothetical 3,500 slots reduces that estimate to 114 GB/s but consumes 59.5 GiB for experts alone. The two cards have 64 GiB in total. These estimates apply to the recorded order, storage representation, group size and cache allowance. Different scheduling, compression or model architectures can change the result.
+
+The paired schedule returned a similar result. Its 2,040-token tail used 13,018 distinct experts, hit permanent GPU slots on 64.35% of selections and repeated 12.28% of selections within groups of four. With 2,560 slots, even the best fixed cache chosen after seeing the trace costs 1.3505 GB/token. At the measured 120.14 GB/s that would leave about 89 tokens/s for the whole group before counting any other costs. The ideal cache replacement model costs 0.7001 GB/token and would need 168.02 GB/s at the goal. The arithmetic assumes reads of whole expert weights, no additional host cache hits and the same grouping. It cannot establish the maximum rate of a future architecture.
+
+For this machine, the practical choice is between faster completion of one conversation and fair progress across several. To approach four times the single-client rate, test a configuration with enough additional GPU memory to keep substantially more routed weights resident and enough bandwidth to execute them. Independent replicas on separate hosts are another option when the target is four isolated interactive sessions. Both alternatives require new measurements.
