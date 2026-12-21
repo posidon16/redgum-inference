@@ -1,0 +1,129 @@
+#pragma once
+#include "known_rows.hpp"
+#include <random>
+
+namespace flash {
+
+// Only the coordinator switches contexts, between completed prompt chunks
+// or committed verifier groups. Both ranks always refer to the same job.
+// Dense weights, expert placement, arena scratch and rank threads are shared.
+class Sequences {
+    struct Plane {
+        u16* key;
+        u16* rows;
+    };
+    struct Local {
+        u16 *ring[layers],*taps,*draft[3];
+        float* pair[3];
+    };
+    struct Slot {
+        Local local[2]{};
+        std::unique_ptr<PrefixCache> cache;
+        int base=0,extent=0;
+        std::vector<int> tokens;
+    };
+    Slot slot[4];
+    Plane original[2][4]{};
+    Runner& run;
+    ServiceBlock& verifier;
+    KnownRows* known;
+    bool markers;
+    int current=0;
+public:
+    struct Job {
+        std::vector<int> ids;
+        VisualRows images;
+        long moves=0;
+        double wait=0;
+        int limit=0,emitted=0,best=-1,last=-1,reused=0;
+        float temp=0,top_p=1;
+        std::mt19937_64 rng;
+        ServiceBlock::Request proposals;
+        std::chrono::steady_clock::time_point begin{},first{};
+        bool active=false,decoding=false;
+        int length()const{return int(ids.size());}
+    } jobs[4];
+
+    Sequences(Runner& r,ServiceBlock& v,KnownRows* k,std::unique_ptr<PrefixCache> first):
+            run(r),verifier(v),known(k),markers(v.chat_cache!=nullptr){
+        require(first && v.head,"concurrency requires prefix and draft state");
+        slot[0].cache=std::move(first);
+        for(int i=1;i<4;i++)slot[i].cache=std::make_unique<PrefixCache>(run,true);
+        for(int rank=0;rank<2;rank++){
+            auto& c=*run.c[rank];c.select();
+            for(int j=0;j<4;j++){
+                auto& l=c.layer[2+6*j];
+                original[rank][j]={l.keys,l.compressed};
+            }
+            for(int i=0;i<4;i++){
+                auto& s=slot[i].local[rank];
+                for(int l=0;l<layers;l++)s.ring[l]=i?c.allocate<u16>(128*512):c.layer[l].ring;
+                s.taps=i?c.allocate<u16>(128*3*hidden):c.taps;
+                for(int j=0;j<3;j++){
+                    s.pair[j]=i?c.allocate<float>(1024):c.layer[2+6*j].pair;
+                    s.draft[j]=i?c.allocate<u16>((spark::window+spark::width)*512):v.head->gpu[rank].l[j].cache;
+                }
+            }
+            size_t avail,total;
+            HIP_OK(hipMemGetInfo(&avail,&total));
+            printf("concurrency rank=%d free=%.1f MiB\n",rank,avail/1048576.);
+        }
+    }
+    // A retained mark is valid only while the corresponding physical rows
+    // still belong to the same slot. Invalidate idle overlaps before writing.
+    void admit(int id,int base,int n,int limit,bool reuse){
+        require(!jobs[id].active && base>=0 && base%128==0 &&
+                base<=flash256::capacity-n-limit,"bad context reservation");
+        auto& s=slot[id];
+        int extent=(n+limit+127)&~127;
+        for(int j=0;j<4;j++)if(j!=id){
+            auto& b=slot[j];
+            if(base<b.base+b.extent && b.base<base+extent){
+                require(!jobs[j].active,"overlapping active contexts");
+                b.cache->clear();b.extent=0;
+            }
+        }
+        if(!reuse || base!=s.base)s.cache->clear();
+        s.cache->restrict_to(extent);
+        s.base=base;s.extent=extent;
+        jobs[id]=Job{};
+        jobs[id].active=true;
+    }
+    bool lendable()const{
+        for(auto& s:slot)if(s.extent && s.base+s.extent>32768)return false;
+        return true;
+    }
+    PrefixCache* bind(int id,bool opening){
+        require(jobs[id].active,"inactive context");
+        auto& s=slot[id];
+        if(id!=current || opening){
+            if(id!=current){
+                run.tokens.swap(slot[current].tokens);
+                run.tokens.swap(s.tokens);
+                current=id;
+            }
+            for(int rank=0;rank<2;rank++){
+                auto& c=*run.c[rank];auto& m=s.local[rank];
+                for(int l=0;l<layers;l++){
+                    auto& a=c.layer[l];
+                    a.ring=m.ring[l];
+                    if(l<2)continue;
+                    int j=std::min(3,(l-2)/6);
+                    size_t offset=s.base/(j==3?1:2);
+                    a.compressed=original[rank][j].rows+offset*512;
+                    a.keys=original[rank][j].key+offset*128;
+                }
+                c.taps=m.taps;
+                for(int j=0;j<3;j++){
+                    c.layer[2+6*j].pair=m.pair[j];
+                    verifier.head->gpu[rank].l[j].cache=m.draft[j];
+                }
+                verifier.bind_history(rank);
+                if(known)known->bind_history(rank);
+            }
+            if(markers)verifier.chat_cache=s.cache.get();
+        }
+        return s.cache.get();
+    }
+};
+}

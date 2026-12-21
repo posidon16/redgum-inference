@@ -41,6 +41,7 @@ class ServiceBlock {
 public:
     PrefixCache* chat_cache=nullptr;
     explicit ServiceBlock(Runner& r,int version):block(r){block.version=version;}
+    void bind_history(int r){block.bind_history(r);}
     void wide_wait(int count){
         require(count>=0 && count<=65536,"wide verification hint");
         block.wide_wait=count;

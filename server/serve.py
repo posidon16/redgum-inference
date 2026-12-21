@@ -1,4 +1,4 @@
-"""Local single-sequence OpenAI Chat Completions and Completions frontend."""
+"""Local OpenAI Chat Completions and Completions frontend."""
 import argparse, json, os, secrets, subprocess, threading, time
 from pathlib import Path
 import vision_input
@@ -70,6 +70,7 @@ class Worker:
             vision_input.verify(os.environ["REDGUM_VISION"])
         rd,wr=os.pipe()
         self.lock=threading.Lock()
+        self.scheduler=None
         self.reader=os.fdopen(rd,'r')
         try:
             # Set policy before HIP initialization and child thread creation.
@@ -87,7 +88,13 @@ class Worker:
         if self.reader.readline()!='ready\n':
             self.close()
             raise RuntimeError('Inference worker failed during loading')
+        if os.environ.get("REDGUM_CONCURRENT") is not None:
+            from scheduler import Scheduler
+            self.scheduler=Scheduler(self.proc,self.reader,MAX_CTX)
+
     def close(self):
+        if self.scheduler:
+            self.scheduler.close()
         # Direct movement registers a large existing host pool. Allow
         # the GPU driver to release it before escalating shutdown.
         start=time.monotonic()
@@ -107,6 +114,8 @@ class Worker:
             self.reader.close()
             print(f"worker shutdown seconds={time.monotonic()-start:.3f} rc={self.proc.returncode}",flush=True)
     def generate(self,request,emit,*,reuse=True,images=()):
+        if self.scheduler:
+            return self.scheduler.generate(request,emit,reuse,images)
         ids,limit,temp,p,seed=request
         with self.lock:
             if not reuse:print('clear_prefix',file=self.proc.stdin)

@@ -19,7 +19,7 @@ class PrefixCache {
         Data rank[2];
     };
     static constexpr int slots=10;
-    Mark marks[slots];
+    std::vector<Mark> marks;
     std::vector<int> history;
     std::string visual_key;
     Runner& run;
@@ -109,8 +109,8 @@ class PrefixCache {
                 move(c.layer[i].keys,rows.data()+at,count*128);at+=count*128;
             }
             for(auto& f:b.frames){
-                auto* m=std::find_if(std::begin(marks),std::end(marks),[&](auto& a){return a.n==f.n;});
-                require(m!=std::end(marks),"missing branch checkpoint");
+                auto* m=std::find_if(marks.data(),marks.data()+marks.size(),[&](auto& a){return a.n==f.n;});
+                require(m!=marks.data()+marks.size(),"missing branch checkpoint");
                 auto& h=f.rank[r];auto& d=m->rank[r];
                 auto buffer=[&](auto* dev,auto& host,size_t count){
                     if(store)host.resize(count);
@@ -129,7 +129,7 @@ class PrefixCache {
     int preview_rows=0,preview_end=0;
     int saved_rows=0;
     void park(){
-        if(!anchor || int(history.size())-saved_rows<anchor+96 || history.size()>32768)return;
+        if(marks.size()<slots || !anchor || int(history.size())-saved_rows<anchor+96 || history.size()>32768)return;
         if(Guard::kb("MemAvailable:")*1024<14*GiB+300*1024*1024)return;
         int last=0,prompt=0;
         for(auto& m:marks){
@@ -151,13 +151,18 @@ public:
     bool short_question(int length)const{
         return !protected_rows && anchor>=2048 && length>anchor && length-anchor<=256;
     }
+    void restrict_to(int available){
+        // Host backups can restore more rows than the caller's new request.
+        if(int(history.size())>available)clear();
+        else std::erase_if(parked,[&](const Branch& b){return int(b.ids.size())>available;});
+    }
     void clear(){
         require(!protected_rows,"active protected request");
         cuts.clear();
         history.clear();visual_key.clear();parked.clear();anchor=0;saved_rows=0;preview_rows=0;
         for(auto& m:marks)m.n=0;
     }
-    explicit PrefixCache(Runner& r):run(r){
+    explicit PrefixCache(Runner& r,bool compact=false):marks(compact?4:slots),run(r){
         for(auto& m:marks)for(int j=0;j<2;j++){
             auto& c=*run.c[j];c.select();auto& d=m.rank[j];
             d.rings=c.allocate<u16>(ring*layers);
@@ -165,7 +170,7 @@ public:
             if(c.taps)d.means=c.allocate<u16>(taps);
             d.logits.resize(scores);
         }
-        printf("prefix enabled checkpoints=%d\n",slots);
+        printf("prefix enabled checkpoints=%zu\n",marks.size());
     }
     // An exact prompt hit needs its logits as well as attention state.
     // Intermediate marks and generated histories never provide logits.
@@ -192,8 +197,8 @@ public:
             transfer(b,false);
             history=std::move(b.ids);
             common=std::mismatch(history.begin(),history.end(),ids.begin(),ids.end()).first-history.begin();
-            hit=std::find_if(std::begin(marks),std::end(marks),[&](auto& m){return m.n==depth;});
-            require(hit!=std::end(marks),"restore branch depth");
+            hit=std::find_if(marks.data(),marks.data()+marks.size(),[&](auto& m){return m.n==depth;});
+            require(hit!=marks.data()+marks.size(),"restore branch depth");
         }else if(length>=2048 && anchor && depth<=anchor && common<=anchor+8)park();
         if(!hit && !image_end && length<2048 && history.size()>=2048 && length+limit<=32768){
             protected_rows=std::min<int>(length+limit,history.size());
@@ -218,6 +223,7 @@ public:
         // Reserve one independent slot for the shared system and tools.
         if(anchor>=start+window && anchor<start+n)cuts.push_back({anchor,&assign(anchor,-1)});
         const int end=start+n,tail=((end-1)/window)*window;
+        if(marks.size()<slots)return; // Small caches keep the anchor and request boundaries.
         int first=std::max(start+window,tail-6*2048);
         for(int i=(first+2047)/2048*2048;i<tail;i+=2048)
             if(i!=anchor)cuts.push_back({i,&assign(i,-1)});

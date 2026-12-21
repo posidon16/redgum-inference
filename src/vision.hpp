@@ -8,6 +8,7 @@
 namespace flash {
 namespace vit=redgum::vision;
 struct VisualRows {
+    std::vector<std::shared_ptr<std::vector<Vector>>> owners;
     std::vector<const Vector*> rows;
     std::vector<u8> flags;
     const float* bias=nullptr;
@@ -28,7 +29,6 @@ class Vision {
     static constexpr size_t capacity=128ull<<20;
     const u8* base;
     const u8* weights;
-    std::vector<std::shared_ptr<Result>> active;
     static constexpr size_t length=vit::header_bytes+vit::weight_bytes;
 public:
     explicit Vision(const char* filename){
@@ -46,7 +46,7 @@ public:
     void read(VisualRows& view,std::istream& header,std::istream& data,FILE* reply,std::span<const int> ids,
               int count,Card& card,u8* workspace){
         static_assert(sizeof(Vector)==hidden*sizeof(u16));
-        active.clear();
+        view.owners.clear();
         view.bias=reinterpret_cast<const float*>(weights+vit::routing_offset);
         view.rows.resize(ids.size());
         view.flags.resize(ids.size());
@@ -92,10 +92,10 @@ public:
                 cache.splice(cache.begin(),cache,it);
                 hits++;
             }
-            active.push_back(cache.front().value);
+            view.owners.push_back(cache.front().value);
             for(int t=0;t<tokens;t++){
                 require(ids[pos+t]==129264,"expected image placeholder");
-                view.rows[pos+t]=&(*active.back())[t];
+                view.rows[pos+t]=&(*view.owners.back())[t];
                 view.flags[pos+t]=1;
             }
             view.end=pos+tokens;

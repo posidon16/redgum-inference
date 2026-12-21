@@ -27,6 +27,12 @@ template<int Max> class BlockTrial {
         return static_cast<T*>(q);
     }
 public:
+    void bind_history(int r){
+        auto& ends=side[r].ends;
+        auto& layer=run.c[r]->layer;
+        for(int l=0;l<layers;l++)ends.rings[l]=layer[l].ring;
+        for(int i=0;i<3;i++)ends.pairs[i]=layer[2+6*i].pair;
+    }
     int version=1;
     bool direct_rows=false;
     int wide_wait=-1;
@@ -96,8 +102,7 @@ public:
             a.state=d.allocate<ds::State>(Max);
             a.index=d.allocate<ds::Index>(Max);
             a.undo=d.allocate<verify::Undo>(1);
-            for(int l=0;l<layers;l++)a.ends.rings[l]=d.layer[l].ring;
-            for(int i=0;i<3;i++)a.ends.pairs[i]=d.layer[2+6*i].pair;
+            bind_history(r);
             a.post=d.pinned<ds::Post>(Max);
             a.published=map(a.post);
             a.result=d.pinned<u16>(Max*chosen*hidden);

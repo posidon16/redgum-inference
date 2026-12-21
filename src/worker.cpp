@@ -3,6 +3,7 @@
 #include "prompt.hpp"
 #include "service_block.hpp"
 #include "known_rows.hpp"
+#include "sequences.hpp"
 #include "../tests/context.hpp"
 #include "../tests/index.hpp"
 #include "../tests/causal.hpp"
@@ -450,7 +451,7 @@ int main(int argc,char** argv)try{
         vision=std::make_unique<Vision>(name);
         run.eng.enable_vision();
     }
-    fprintf(out,"ready\n");fflush(out);
+
     std::string line;
     StageTiming generation;
     const bool analyze=std::getenv("DS_ANALYZE")!=nullptr;
@@ -509,156 +510,20 @@ int main(int argc,char** argv)try{
     bool retained=false;
     bool after_suite=false;
     size_t boundary=0;
-    while(std::getline(std::cin,line)){
-        if(line=="quality" && std::getenv("DS_EXTRA_CHECKS") && !after_suite){
-            source.transfers->commit();
-            boundary=source.record.size();
-            after_suite=true;
-            fprintf(out,"after suite\n");fflush(out);
-            continue;
-        }
-        if(line=="quit")break;
-        if(line=="clear_prefix"){
-            retained=false;
-            if(prefix)prefix->clear();
-            continue;
-        }
-        if(line=="probe" && std::getenv("DS_AFTER_SUITE")){
-            schedule_probe(run,source,workers);
-            fprintf(out,"probe done\n");fflush(out);
-            break;
-        }
-        int n,max_tokens;
-        float temp,p;
-        uint64_t seed;
-        std::istringstream in(line);
-        require(bool(in>>n>>max_tokens>>temp>>p>>seed) && n>0 && max_tokens>0 && n<=flash256::capacity &&
-                max_tokens<=flash256::capacity-n && temp>=0 && temp<=2 && p>0 && p<=1,"IPC request");
-        source.transfers->commit();
-        source.note(65534);
-        source.hits=0;source.evaluated=0;
-        long moves=source.transfers->moved;
-        double wait=source.transfers->waited;
-        std::mt19937_64 rng(seed);
-        run.tokens.clear();
-        std::fill_n(run.hist,7,0);
-        std::fill_n(run.times,6,0.);
-        source.guard.check();
-        auto begin=Clock::now();
-        int best=-1;
-        std::vector<int> ids(n);
-        for(int& id:ids)require(bool(in>>id),"missing input");
-        VisualRows images;
-        int count=0;
-        if(in>>count){
-            require(vision && count>0 && count<=8,"vision request");
-            // The fixed prompt arena held temporary decode slots. Invalidate
-            // that loan before the encoder can overwrite its contents.
-            retained=false;
-            auto& d=*batch.part[0];
-            d.c.sync();
-            vision->read(images,in,std::cin,out,ids,count,d.c,d.arena->base);
-        }
-        int reused=prefix?prefix->begin(ids,max_tokens,best,images.identity,images.end):0;
-        const bool carry=reset_heat && reused>=2048 && n-reused<=150;
-        if(reset_heat)source.heat.retain(carry?.85f:0.f);
-        // Only a qualifying short append can consume the previous
-        // generation's loan. Prefix switches copy at most 32768 rows.
-        // Any other request invalidates it before scratch can be used.
-        bool previous=retained,bridge=false;
-        retained=false;
-        int start=reused;
-        if(start<n){
-            if(images.end>start){
-                require(start==0,"partial vision history");
-                best=batch.forward(ids,grouped,0,prefix.get(),&images);
-            }else if(prefix && n-start<=150){
-                auto rows=std::span<const int>(ids).subspan(start);
-#ifdef FLASH_CLAMP
-                place_producers(true);
-#endif
-                bool boost=reused>0 && prompt_team[0];
-                if(boost)switch_team();
-                source.layer_moves=layer_moves;
-                const bool share=known && boost && reuse && carry && temp==0 && rows.size()>=7;
-                if(share){
-                    require(!source.transfers->cache && !known->borrowed,"append scratch already in use");
-                    bool lend=AssistStore::fits(n,max_tokens,prefix->protects_history());
-                    bridge=lend && reuse->extended();
-                    if(bridge && previous)reuse->resume(&source.heat);
-                    else reuse->reset(lend?&source.heat:nullptr);
-                    known->borrowed=reuse.get();
-                }
-                while(known && rows.size()>=7){
-                    // Keep both groups occupied when closing a short turn.
-                    int n=std::min<int>(12,rows.size());
-                    if(rows.size()>=14 && rows.size()<=24)n=int(rows.size()/2);
-                    best=known->append(source,rows.first(n),n==int(rows.size()));
-                    rows=rows.subspan(n);
-                }
-                if(share){
-                    // Each append drains the compute streams and both host
-                    // teams. Placement uses separate buffers during prompts.
-                    known->borrowed=nullptr;
-                    if(!bridge)reuse->reset();
-                }
-                if(!rows.empty())best=verifier->append(run,source,rows);
-                if(boost)switch_team();
-                source.layer_moves=false;
-#ifdef FLASH_CLAMP
-                place_producers(false);
-#endif
-            }else if(n>=256){
-                if(start&1){run.step(ids[start],source,false);start++;}
-                best=batch.forward(ids,grouped,start,prefix.get());
-            }else for(int i=0;i<n;i++){
-                best=run.step(ids[i],source,i+1==n);
-                if(i%128==127)source.guard.check();
-            }
-            if(prefix)prefix->snapshot(best);
-        }
-        require(best>=0 && run.tokens==ids,"prompt boundary");
-        source.note(65533);
-        // No slot changes at this boundary. The previous prompt's
-        // transfers still complete normally in both ranks.
-        if(!carry && prompt_hold!=1.f)source.heat.retain(prompt_hold);
-        source.layer_moves=layer_moves;
-        if(analyze && !after_suite)run.timing=&generation;
-#ifdef FLASH_CLAMP
-        place_producers(true);
-#endif
-        auto first=Clock::now();
-        int emitted=0;
-        ServiceBlock::Request proposals;
-        if(reuse && temp==0){
-            bool eligible=AssistStore::fits(n,max_tokens,prefix && prefix->protects_history());
-            retained=eligible && reuse->extended();
-            if(retained && bridge)reuse->resume(&source.heat);
-            else reuse->reset(eligible?&source.heat:nullptr);
-            printf("generation temporary slots=%d\n",reuse->size());
-            verifier->use_store(reuse.get(),&source.heat);
-            Policy generation_policy=policy;
-            generation_policy.min_gain=4.15f;
-            source.heat.recurrence(true);
-            source.heat.configure(generation_policy);
-            source.transfers->cache=reuse.get();
-        }
-        for(int i=0;i<max_tokens;i++){
-            int token=sample(run,best,temp,p,rng);
-            fprintf(out,"%d\n",token);fflush(out);
-            emitted++;
-            if(!std::getline(std::cin,line) || line=="stop")break;
-            require(line=="next" && token!=1 && i+1<max_tokens,"IPC next");
-            if(proposals.queued() || (verifier && temp==0 &&
-               verifier->attempt(proposals,run,source,token,max_tokens-i-1))){
-                best=proposals.pop();
-            }else best=run.step(token,source,true);
-            if(i%128==127)source.guard.check();
-        }
+    std::unique_ptr<Sequences> streams;
+    if(std::getenv("REDGUM_CONCURRENT")){
+        require(verifier && prefix && known && reuse,"concurrent profile");
+        streams=std::make_unique<Sequences>(run,*verifier,known.get(),std::move(prefix));
+    }
+    fprintf(out,"ready\n");fflush(out);
+    bool generating=false,greedy_mode=false;
+    auto drain=[&]{
+        if(!generating)return;
+        generating=false;
 #ifdef FLASH_CLAMP
         place_producers(false);
 #endif
-        if(reuse && temp==0){
+        if(reuse && greedy_mode){
             source.transfers->commit();
             source.transfers->cache=nullptr;
             source.heat.recurrence(false);
@@ -673,6 +538,221 @@ int main(int argc,char** argv)try{
         }
         source.layer_moves=false;
         run.timing=nullptr;
+    };
+    auto decode_mode=[&](bool greedy,bool lend,bool bridge){
+        if(generating && greedy==greedy_mode)return;
+        drain();
+        generating=true;
+        greedy_mode=greedy;
+        source.layer_moves=layer_moves;
+        if(analyze && !after_suite)run.timing=&generation;
+#ifdef FLASH_CLAMP
+        place_producers(true);
+#endif
+        if(reuse && greedy){
+            bool eligible=lend;
+            retained=eligible && reuse->extended();
+            if(retained && bridge)reuse->resume(&source.heat);
+            else reuse->reset(eligible?&source.heat:nullptr);
+            printf("generation temporary slots=%d\n",reuse->size());
+            verifier->use_store(reuse.get(),&source.heat);
+            Policy generation_policy=policy;
+            generation_policy.min_gain=4.15f;
+            source.heat.recurrence(true);
+            source.heat.configure(generation_policy);
+            source.transfers->cache=reuse.get();
+        }
+    };
+    // A command runs one bounded prefill slice or one verified draft
+    // group. The original synchronous protocol remains available.
+    auto single_prefix=std::move(prefix);
+    while(std::getline(std::cin,line)){
+        if(line=="quality" && std::getenv("DS_EXTRA_CHECKS") && !after_suite){
+            source.transfers->commit();
+            boundary=source.record.size();
+            after_suite=true;
+            fprintf(out,"after suite\n");fflush(out);
+            continue;
+        }
+        if(line=="quit")break;
+        if(line=="clear_prefix"){
+            retained=false;
+            if(single_prefix)single_prefix->clear();
+            continue;
+        }
+        if(line=="probe" && std::getenv("DS_AFTER_SUITE")){
+            schedule_probe(run,source,workers);
+            fprintf(out,"probe done\n");fflush(out);
+            break;
+        }
+        std::istringstream in(line);
+        int slot=0,base=0,keep=1,chunk=flash256::capacity;
+        std::string op="begin";
+        if(streams){
+            require(bool(in>>op>>slot) && slot>=0 && slot<4,"stream command");
+            require(op=="begin" || op=="advance" || op=="cancel","stream verb");
+            if(op=="begin")require(bool(in>>base>>keep),"stream start");
+            if(op!="cancel")require(bool(in>>chunk) && chunk>=256 &&
+                        chunk<=flash256::capacity && chunk%128==0,"prefill slice");
+        }
+        Sequences::Job single;
+        auto& job=streams?streams->jobs[slot]:single;
+        const bool opening=op=="begin";
+        const bool cancelling=op=="cancel";
+        auto& max_tokens=job.limit;
+        auto& temp=job.temp;
+        auto& p=job.top_p;
+        auto& rng=job.rng;
+        auto& best=job.best;
+        auto& images=job.images;
+        auto& reused=job.reused;
+        auto& begin=job.begin;
+        auto& first=job.first;
+        auto& emitted=job.emitted;
+        auto& proposals=job.proposals;
+        if(opening){
+            int n,limit;
+            float temperature,top;
+            uint64_t seed;
+            require(bool(in>>n>>limit>>temperature>>top>>seed) && n>0 && limit>0 && n<=flash256::capacity &&
+                    limit<=flash256::capacity-n && temperature>=0 && temperature<=2 && top>0 && top<=1,"IPC request");
+            drain();
+            if(streams)streams->admit(slot,base,n,limit,keep!=0);
+            temp=temperature;p=top;max_tokens=limit;rng.seed(seed);
+            job.ids.resize(n);
+        }
+        PrefixCache* prefix=streams?streams->bind(slot,opening):single_prefix.get();
+        if(cancelling){
+            drain();
+            source.transfers->commit();
+            if(prefix->protects_history())prefix->finish(job.length());
+            else prefix->clear();
+            job=Sequences::Job{};
+            fprintf(out,"cancelled %d\n",slot);fflush(out);
+            continue;
+        }
+        if(opening){
+            source.transfers->commit();
+            source.note(65534);
+            source.hits=0;source.evaluated=0;
+            job.moves=source.transfers->moved;
+            job.wait=source.transfers->waited;
+            run.tokens.clear();
+            std::fill_n(run.hist,7,0);
+            std::fill_n(run.times,6,0.);
+            source.guard.check();
+            begin=Clock::now();
+            for(int& id:job.ids)require(bool(in>>id) && id>=0 && id<129280,"missing input");
+            int count=0;
+            if(in>>count){
+                require(vision && count>0 && count<=8,"vision request");
+                retained=false;
+                auto& d=*batch.part[0];
+                d.c.sync();
+                vision->read(images,in,std::cin,out,job.ids,count,d.c,d.arena->base);
+            }
+            reused=prefix?prefix->begin(job.ids,max_tokens,best,images.identity,images.end):0;
+            if(reset_heat)source.heat.retain(reused>=2048 && job.length()-reused<=150?.85f:0.f);
+        }
+        const bool allow_lending=!streams || streams->lendable();
+        bool bridge=false;
+        if(!job.decoding){
+            drain();
+            const bool carry=reset_heat && reused>=2048 && job.length()-reused<=150;
+            const bool previous=retained;
+            retained=false;
+            int n=std::min(job.length(),(int(run.tokens.size())&~1)+chunk);
+            auto ids=std::span<const int>(job.ids).first(n);
+            int start=int(run.tokens.size());
+            if(start<n){
+                if(images.end>start){
+                    require(!(start&1),"partial vision history");
+                    best=batch.forward(ids,grouped,start,prefix,&images);
+                }else if(prefix && n-start<=150 && n==job.length()){
+                    auto rows=std::span<const int>(ids).subspan(start);
+#ifdef FLASH_CLAMP
+                    place_producers(true);
+#endif
+                    bool boost=reused>0 && prompt_team[0];
+                    if(boost)switch_team();
+                    source.layer_moves=layer_moves;
+                    const bool share=known && boost && reuse && carry && temp==0 && rows.size()>=7;
+                    if(share){
+                        require(!source.transfers->cache && !known->borrowed,"append scratch already in use");
+                        bool lend=allow_lending && AssistStore::fits(n,max_tokens,prefix->protects_history());
+                        bridge=lend && reuse->extended();
+                        if(bridge && previous)reuse->resume(&source.heat);
+                        else reuse->reset(lend?&source.heat:nullptr);
+                        known->borrowed=reuse.get();
+                    }
+                    while(known && rows.size()>=7){
+                        // Keep both groups occupied when closing a short turn.
+                        int n=std::min<int>(12,rows.size());
+                        if(rows.size()>=14 && rows.size()<=24)n=int(rows.size()/2);
+                        best=known->append(source,rows.first(n),n==int(rows.size()));
+                        rows=rows.subspan(n);
+                    }
+                    if(share){
+                        // Each append drains the compute streams and both host
+                        // teams. Placement uses separate buffers during prompts.
+                        known->borrowed=nullptr;
+                        if(!bridge)reuse->reset();
+                    }
+                    if(!rows.empty())best=verifier->append(run,source,rows);
+                    if(boost)switch_team();
+                    source.layer_moves=false;
+#ifdef FLASH_CLAMP
+                    place_producers(false);
+#endif
+                }else if(n>=256){
+                    if(start&1){run.step(ids[start],source,false);start++;}
+                    best=batch.forward(ids,grouped,start,prefix);
+                }else for(int i=start;i<n;i++){
+                    best=run.step(ids[i],source,i+1==n);
+                    if(i%128==127)source.guard.check();
+                }
+                if(prefix && n==job.length())prefix->snapshot(best);
+            }
+            if(n<job.length()){
+                require(streams && int(run.tokens.size())==n,"prefill yield");
+                fprintf(out,"prefill %d %d\n",slot,n);fflush(out);
+                continue;
+            }
+            require(best>=0 && run.tokens==job.ids,"prompt boundary");
+            source.note(65533);
+            if(!carry && prompt_hold!=1.f)source.heat.retain(prompt_hold);
+            job.decoding=true;
+            first=Clock::now();
+        }
+        int n=job.length();
+        decode_mode(temp==0,allow_lending && AssistStore::fits(n,max_tokens,prefix && prefix->protects_history()),bridge);
+        if(streams)fprintf(out,"tokens %d",slot);
+        for(;;){
+            if(emitted){
+                if(proposals.queued() || (verifier && temp==0 &&
+                   verifier->attempt(proposals,run,source,job.last,max_tokens-emitted))){
+                    best=proposals.pop();
+                }else best=run.step(job.last,source,true);
+                if(emitted%128==0)source.guard.check();
+            }
+            job.last=sample(run,best,temp,p,rng);
+            emitted++;
+            if(streams){
+                fprintf(out," %d",job.last);
+                if(job.last==1 || emitted==max_tokens || !proposals.queued())break;
+            }else{
+                fprintf(out,"%d\n",job.last);fflush(out);
+                if(!std::getline(std::cin,line) || line=="stop")break;
+                require(line=="next" && job.last!=1 && emitted<max_tokens,"IPC next");
+            }
+        }
+        if(streams){
+            fprintf(out,"\n");fflush(out);
+            if(emitted<max_tokens && job.last!=1)continue;
+        }
+        drain();
+        const auto moves=job.moves;
+        const auto wait=job.wait;
         double prompt=std::chrono::duration<double>(first-begin).count();
         double decode=std::chrono::duration<double>(Clock::now()-first).count();
         if(prefix)prefix->finish(n);
@@ -689,7 +769,9 @@ int main(int argc,char** argv)try{
         printf("request n=%d out=%d pp=%.2f tg=%.2f ms_stage",n,emitted,(n-reused)/prompt,(emitted-1)/decode);
         for(double v:run.times)printf(" %.3f",v/(n+emitted-1));
         printf("\n");
+        if(streams)job=Sequences::Job{};
     }
+    drain();
     if(analyze){
         generation.dump();generation.summary();
         for(auto& team:run.cpu)team->report_arrivals();

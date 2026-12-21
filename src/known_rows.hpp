@@ -24,6 +24,12 @@ class KnownRows {
     int start=0;
     std::unique_ptr<Assist::Lane> *buffers=nullptr;
 public:
+    void bind_history(int r){
+        auto& ends=side[r].ends;
+        auto& layer=run.c[r]->layer;
+        for(int l=0;l<layers;l++)ends.rings[l]=layer[l].ring;
+        for(int i=0;i<3;i++)ends.pairs[i]=layer[2+6*i].pair;
+    }
     // Valid only across slices and groups of one short, cached prompt.
     // The coordinator owns the index, rank producers get immutable plans.
     AssistStore* borrowed=nullptr;
@@ -37,8 +43,7 @@ public:
             // never overwrite the earlier slice's selected history indices.
             a.index=c.allocate<ds::Index>(Max);
             for(auto& b:a.undo)b=c.allocate<verify::Undo>(1);
-            for(int l=0;l<layers;l++)a.ends.rings[l]=c.layer[l].ring;
-            for(int i=0;i<3;i++)a.ends.pairs[i]=c.layer[2+6*i].pair;
+            bind_history(r);
             a.post=c.pinned<ds::Post>(Max);
             a.published=map(a.post);
             a.input=c.pinned<u16>(Max*hidden);
