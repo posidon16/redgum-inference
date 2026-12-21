@@ -70,6 +70,15 @@ class Allocation(unittest.TestCase):
         self.assertTrue(reserve(req, active, 32768, hints))
         self.assertEqual(req.extent, old.extent)
 
+    def test_large_previous_reservation_shrinks(self):
+        active = []
+        hints = {0: Hint(0, 0, 262144, [11]*4096)}
+        for i in range(4):
+            req = Request(([11+i]*4096, 61440, 0, 1, i), True, ())
+            self.assertTrue(reserve(req, active, 262144, hints))
+            self.assertEqual((req.base, req.extent), (65536*i, 65536))
+            active.append(req)
+
     def test_retain_and_evict(self):
         hints = {0: Hint(0, 0, 512, [1]*512)}
         small = job(10)

@@ -97,7 +97,7 @@ def reserve(job, active, capacity, hints=None):
             if not score:
                 break
             # A shorter branch may need to restore an earlier, longer turn.
-            job.retained = old.extent
+            job.retained = min(old.extent, (job.extent+4095)//4096*4096)
             if place(old.base, old.slot):
                 job.warm = score >= 2048 and len(job.params[0])-score <= 150
                 return True
