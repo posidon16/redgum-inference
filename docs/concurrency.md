@@ -13,9 +13,11 @@ python3 -B -m unittest discover -s tests
 python3 -B tests/bench_concurrent.py tests/concurrent_cases.json results.jsonl --check-reference
 python3 -B tests/bench_continuous.py tests/concurrent_cases.json rolling.jsonl --cycles 3
 python3 -B tests/check_isolation.py
+python3 -B tests/check_prefill_cancel.py
 python3 -B tests/bench_sessions.py warm.jsonl
 python3 -B tests/vision_concurrent.py
 python3 -B tests/bench_budget.py "$REDGUM_TOKENIZER" budget.json --width 4 --extent 65536
+python3 -B tests/bench_budget.py "$REDGUM_TOKENIZER" long.json --extent 65536 --reserve 512 --sustain
 ```
 
 The four synthetic prompts are TypeScript, fiction, PostgreSQL and a science explanation. All use greedy generation, 512 new tokens and disabled prompt caching. For the v0.2.0 run, disable the scheduler and profiling. Each run writes a new file. The reference check validates answer bytes, completion length and stop reason. The chat test needs the companion adapter on port 18082. It changes conversation branches and asks each client to recall its own project word. The budget test reserves the exact extent including generation capacity and checks a distinct answer per request.
@@ -53,6 +55,38 @@ Each row below uses a 512-token output cap per client. Group, joint and client r
 | 4bbbf05 combined attention, up to six draft and anchor rows | 4 | 53.68 | 57.56 | 13.56–15.01 | 33.8 |
 
 The initial 4bbbf05 chat test passed 32/32 answers. Median time to first visible text was 123 ms for an identical prompt, 873 ms on follow-up, 596 ms opening a branch and 1,539 ms on return. Three chats grew across a reservation boundary and required fresh prefill, up to 25.75 s. This motivates the aligned growth space and retained branch extents in 6a7d7d0. The mixed greedy and seeded sampling test passed on 4bbbf05 including a sampled disconnect, a greedy disconnect and four new requests.
+
+### Four-client placement and transfer experiments
+
+The fastest of eight placement trials split the four clients into two pairs. While the CPU evaluated one pair's experts, the GPUs started attention for the other pair. The scheduler kept a longer history of expert popularity and waited for more work to accumulate before offloading host assignments to the GPUs. In concurrent mode this policy applies to four target rows. Two and three clients use a combined batch. For a lower CPU cost on four clients, try `REDGUM_BATCH_POLICY="0 4 6 2 0.995 4.15"` on the worker. The fields are the pipeline switch, first and second offload thresholds, offload limit, heat decay and minimum placement gain. These are experimental settings.
+
+| Four clients, 512 tokens each | Joint tokens/s | Slowest client | Mean CPU cores |
+|---|---:|---:|---:|
+| Combined, original placement | 61.70 | 15.41 | 23.58 |
+| Combined, limit to one offload | 61.01 | 15.25 | 24.09 |
+| Combined, longer history | 63.38 | 15.84 | 23.54 |
+| Paired, thresholds 4 and 6 | 61.00 | 15.24 | 24.17 |
+| Paired, thresholds 6 and 9 | 64.25 | 16.05 | 26.73 |
+| Same, repeat | 65.19 | 16.30 | 27.10 |
+| Paired, 6 and 9, longer history | 68.11 | 17.03 | 26.91 |
+| Paired, promotions disabled during batches | 61.95 | 15.47 | 27.98 |
+
+Two more independent runs of the fastest configuration measured 67.98 and 68.14 tokens/s. All 40 replies in these ten runs matched v0.2.0. The joint rate averaged 68.08 tokens/s, about 17.02 per client or **28.4% of the goal**. With intervening prompts included the group rate was about 63.2. End to end it was 61.7. CPU figures use the worker service's CPU time divided by elapsed wall time, including prompts. Increasing the decay from 0.98 to 0.995 cut moves from about 11,550 to 5,800 per four-client run. Permanent hits remained around 64%.
+
+### Context capacity and latency
+
+These cold tests use synthetic build logs, one distinct expected answer per request and a 32-token output allowance. The rate divides all input tokens by elapsed time from the earliest send through the last client's first visible text. Each row is one run. Longer answers and cache hits change these results.
+
+| Client reservations | Pool | Total input tokens | Combined prompt tokens/s | Last first text |
+|---|---:|---:|---:|---:|
+| 1 × 262,144 | Default | 262,112 | 1,047 | 250.3 s |
+| 2 × 131,072 | Default | 262,080 | 1,243 | 210.9 s |
+| 4 × 65,536 | Default | 262,016 | 1,306 | 200.6 s |
+| 4 × 131,072 | Double | 524,160 | 1,154 | 454.1 s |
+
+All expected words matched. The double pool used 2,320 permanent expert slots and left 722 and 1,094 MiB of device memory free. With the default pool there were 968 and 1,340 MiB free. Four simultaneous 262,144-position reservations would require an additional 2,400 MiB per GPU over the default. Retaining the device safety margin would move about 194 more experts to RAM, about 3.3 GiB. The observed host margin at registration was smaller, so we did not run that configuration.
+
+With the larger pool and aligned room for conversation growth, all 32 chat answers passed. Median first text improved to 115 ms on identical repeats, 535 ms on follow-ups, 434 ms on branches and 1,403 ms on return. An appended turn still depended on how many tokens we had to replay. Long prompts also competed with active decoders. The next revision rotates the initial 16,384-token prompt slices, uses 1,024-token slices alongside decoding and protects the overlapping suffix of short side questions.
 
 ## What limits the four-client rate?
 
