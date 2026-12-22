@@ -26,6 +26,11 @@ struct Device {
     int *path,*indices;
     float* margin;
 };
+struct History {int at; U* keys[3];};
+void twin_attention(Device,int,History,History,Stream);
+void twin_ffn(Device,const State*,int,int,Stream);
+void twin_head(Device,const State*,ds::Quant,int,Stream);
+void twin_paths(Device,const State*,int,int,int,Stream,float);
 void projection(int mode);
 bool packed_projection();
 void project_seed(Device,const U*,int,int,Stream);

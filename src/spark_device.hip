@@ -90,24 +90,25 @@ void publish_next(Device d,const U* trial,int pos,int n,Stream s){
 __global__ void mix_rows(State* a,ds::Link link){
     ds::link_waves(a+blockIdx.y,link);
 }
-// The link and the two input projections read the same five-row
+// The link and the two input projections read the same draft
 // batch and write independent fields. Give each group its own blocks.
 // All positions use the original ordered FMAs and wave reduction.
+template<int Batch>
 __global__ void draft_links_and_inputs(State* a,ds::Link link,const U* qa,const U* kv){
-    if(blockIdx.x<50){ds::link_waves<8,N>(a,link);return;}
+    if(blockIdx.x<50){ds::link_waves<8,Batch>(a,link);return;}
     int r=(blockIdx.x-50)*4+threadIdx.x/32;
     bool key=r>=1280;
     if(key)r-=1280;
     int lane=threadIdx.x%32,rows=key?512:1280;
     auto data=reinterpret_cast<const B*>(key?kv:qa);
     ds::Quant q{H,rows,ds::mx8,data,data+rows*H,nullptr,nullptr,nullptr};
-    float acc[N]={};
+    float acc[Batch]={};
     #pragma unroll 1
     for(int k=lane*8;k<H;k+=256){
         float weights[8];
         ds::native_coefficients<ds::mx8>(q,r,k,weights);
         #pragma unroll
-        for(int t=0;t<N;t++){
+        for(int t=0;t<Batch;t++){
             ds::NativeVec x;
             __builtin_memcpy(&x,a[t].x+k,16);
             #pragma unroll
@@ -115,14 +116,14 @@ __global__ void draft_links_and_inputs(State* a,ds::Link link,const U* qa,const 
         }
     }
     #pragma unroll
-    for(int t=0;t<N;t++){
+    for(int t=0;t<Batch;t++){
         U y=narrow(ds::sum(acc[t]));
         if(!lane)(key?a[t].key:a[t].qr)[r]=y;
     }
 }
 static void draft_inputs(State* a,const Stage& l,Stream s){
     if(packed_projection()){
-        draft_links_and_inputs<<<50+(1280+512)/4,128,0,s>>>(a,l.attn,l.qa,l.kv);
+        draft_links_and_inputs<N><<<50+(1280+512)/4,128,0,s>>>(a,l.attn,l.qa,l.kv);
         return;
     }
     mix_rows<<<dim3(50,N),128,0,s>>>(a,l.attn);
@@ -146,12 +147,13 @@ __global__ void ff_input(State* a,const float* norm){
     a+=blockIdx.x;
     ds::collapse_norm_body(a,a->work.x,norm);
 }
-// The first 50 blocks read the link weights for all five rows.
+// The first 50 blocks read the link weights for all draft rows.
 // The other blocks score independent experts. Preserve the lane
 // assignment, ordered FMAs and reduction tree of each dot product.
+template<int Batch>
 __global__ void draft_links_and_scores(State* a,ds::Link link,const float* w){
     if(blockIdx.x<50){
-        ds::link_waves<8,N>(a,link);
+        ds::link_waves<8,Batch>(a,link);
         return;
     }
     int block=blockIdx.x-50;
@@ -191,7 +193,7 @@ __global__ void draft_balance_and_rank(State* a,ds::Link link,const float* bias)
     }
 }
 static void route_draft(State* a,const Stage& l,Stream s){
-    draft_links_and_scores<<<50+32*N,128,0,s>>>(a,l.ffn,l.router);
+    draft_links_and_scores<N><<<50+32*N,128,0,s>>>(a,l.ffn,l.router);
     draft_balance_and_rank<<<dim3(2,N),128,0,s>>>(a,l.ffn,l.bias);
 }
 // A draft layer routes five positions to three experts each. Each thread
@@ -214,19 +216,21 @@ __global__ void group_draft(State* a){
     a->raw[id]=float(before%2?0:(id+1)|(next<<4));
 }
 constexpr int gates_per_wave=2,outputs_per_wave=8,draft_waves=4;
-template<int K,int C> __device__ __forceinline__ void draft_group(
+template<int K,int C,int Bits=4> __device__ __forceinline__ void draft_group(
         State* a,const B* weights,const float* table,int packed){
     constexpr int G=gates_per_wave,O=outputs_per_wave,Waves=draft_waves;
     int lane=threadIdx.x%32,row=blockIdx.x*Waves+threadIdx.x/32;
     const U* x[C];U* y[C];
     #pragma unroll
     for(int i=0;i<C;i++){
-        int id=((packed>>(4*i))&15)-1;
+        int id=((packed>>(Bits*i))&((1<<Bits)-1))-1;
         auto& b=a[id/3];
         x[i]=K==H?b.work.x:b.all[id%3];
         y[i]=K==H?b.all[id%3]:b.gpu[id%3];
     }
-    auto base=weights+a[blockIdx.y/3].work.route.id[blockIdx.y%3]*mx::Raw::unit;
+    static_assert(Bits==4 || Bits==5);
+    int lead=Bits==4?int(blockIdx.y):(packed&31)-1;
+    auto base=weights+a[lead/3].work.route.id[lead%3]*mx::Raw::unit;
     if constexpr(K==F){
         auto p=base+2*mx::Raw::matrix+row*O*mx::Raw::down;
         U v[O][C];
@@ -348,4 +352,5 @@ void walk(Device d,const State* peer,int anchor,Stream s){
     }
 }
 #include "spark_walk.inc"
+#include "spark_pair.inc"
 }

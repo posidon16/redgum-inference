@@ -6,11 +6,20 @@
 #include "draft_shortlist.hpp"
 #include "resident.hpp"
 #include "verify_device.hpp"
+#include <string_view>
 
 namespace flash::spark {
 using Shortlist=DraftShortlist<spark_gpu::draft_rows>;
+// Use one switch for the scheduler and the allocation of pair scratch.
+// An explicit batch size or the manual opt-out retains the serial layout.
+inline bool paired_drafts_enabled(){
+    auto rows=std::getenv("REDGUM_BATCH_ROWS");
+    return enabled_option("REDGUM_CONCURRENT") && (!rows || std::string_view(rows)=="0") &&
+        (!std::getenv("REDGUM_PAIRED_DRAFT") || enabled_option("REDGUM_PAIRED_DRAFT"));
+}
 class Engine {
     Runner& run;
+    const bool paired=paired_drafts_enabled();
     Vector* embeds=nullptr;
     int* result=nullptr;
     float* peaks=nullptr;
@@ -53,7 +62,10 @@ class Engine {
         require(!c.taps && !c.trial_taps,"draft already installed");
         c.taps=c.allocate<u16>(window*3*hidden);
         c.trial_taps=c.allocate<u16>(6*3*hidden);
-        d.a=c.allocate<ds::State>(width);
+        // A pair shares the synchronous draft scratch. Each request
+        // keeps its own ring. The serial worker retains its old footprint.
+        int rows=paired?2*width:width;
+        d.a=c.allocate<ds::State>(rows);
         d.indices=c.allocate<int>(2*spark_gpu::draft_rows);
         if(!r)indices=c.pinned<int>(2*spark_gpu::draft_rows);
         // Keep each rank's partial projection alive while its peer reads it.
@@ -62,7 +74,7 @@ class Engine {
         d.keys=c.allocate<u16>(6*512);
         if(spark_gpu::packed_projection() && !enabled_option("REDGUM_NO_DRAFT_OVERLAP"))
             staged[r]=c.allocate<u16>(stages*window*512);
-        d.query=c.allocate<u16>(width*16384);
+        d.query=c.allocate<u16>(rows*16384);
         d.table=device_lut(c.hot.get());
         d.norm=f("dspark.enc.output_norm.weight",hidden);
         d.outnorm=f("dspark.output_norm.weight",hidden);
@@ -76,7 +88,7 @@ class Engine {
             margins=c.pinned<float>(width);
             peaks=c.pinned<float>(width*peak_size);
             result=c.pinned<int>(width);
-            embeds=c.pinned<Vector>(2);
+            embeds=c.pinned<Vector>(paired?3:2);
             run.embed.copy(noise,embeds[1].data());
         }
         for(int i=0;i<stages;i++){
@@ -198,6 +210,76 @@ public:
             },false);
         }
         if(split)run.both([&](int r){run.c[r]->await_peer(*run.c[1-r],1);},false);
+    }
+    // Two independent input descriptors. State that outlives the current
+    // draft is always owned by a particular slot.
+    struct PairInput {
+        int token=-1;
+        spark_gpu::History rank[2]{};
+    };
+    bool can_batch()const{
+        return paired && grouped==3 && walk_mode==spark_gpu::peak_walk &&
+               spark_gpu::packed_projection();
+    }
+    static constexpr int pair_width=2;
+    void propose_two(const PairInput (&in)[2],int (&dst)[2*pair_width],float (&gaps)[2*pair_width]){
+        constexpr int n=pair_width;
+        static_assert(width==5 && stages==3 && 2*n<=width);
+        require(can_batch(),"combined draft settings");
+        for(int i=0;i<2;i++){
+            int p=in[i].rank[0].at;
+            require(in[i].token>=0 && in[i].token<vocab && p>0 && p+width<=flash256::capacity &&
+                    in[i].rank[1].at==p,"combined input");
+            run.embed.copy(in[i].token,embeds[i?2:0].data());
+        }
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            for(int i=0;i<2;i++){
+                auto* a=gpu[r].a+width*i;
+                c.put(a[0].x,embeds[i?2:0].data(),hidden);
+                c.put(a[1].x,embeds[1].data(),hidden);
+                spark_gpu::start_group(a,c.stream);
+            }
+        },false);
+        for(int l=0;l<stages;l++){
+            run.watch.layer.store(40+l,std::memory_order_relaxed);
+            run.watch.main.set("twin_attention");
+            run.both([&](int r){
+                auto& c=*run.c[r];c.select();
+                if(l){
+                    c.await_peer(*run.c[1-r],1);
+                    verify::join(gpu[r].a,gpu[1-r].a,2*width,c.stream);
+                }
+                spark_gpu::twin_attention(gpu[r],l,in[0].rank[r],in[1].rank[r],c.stream);
+                c.announce(0);
+            },false);
+            run.watch.main.set("twin_experts");
+            run.both([&](int r){
+                auto& c=*run.c[r];c.select();
+                c.await_peer(*run.c[1-r],0);
+                spark_gpu::twin_ffn(gpu[r],gpu[1-r].a,l,l+1==stages?n:width,c.stream);
+                c.announce(1);
+            },false);
+        }
+        run.watch.main.set("twin_head");
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            c.await_peer(*run.c[1-r],1);
+            spark_gpu::twin_head(gpu[r],gpu[1-r].a,c.lmhead,n,c.stream);
+            c.announce(0);
+        },false);
+        auto& c=*run.c[0];c.select();
+        c.await_peer(*run.c[1],0);
+        // The two independent walks consume distinct compressed rows and
+        // keep separate anchors, paths and confidence margins.
+        run.watch.main.set("twin_walk");
+        spark_gpu::twin_paths(gpu[0],gpu[1].a,in[0].token,in[1].token,n,c.stream,walk_threshold);
+        c.get(result,gpu[0].path,2*n);c.get(margins,gpu[0].margin,2*n);c.sync();
+        for(int i=0;i<2*n;i++){
+            require(result[i]>=0 && result[i]<vocab && std::isfinite(margins[i]) && margins[i]>=0,
+                    "invalid combined proposal");
+            dst[i]=result[i];gaps[i]=margins[i];
+        }
     }
     static constexpr int peak_size=3*spark_gpu::peak_blocks;
     std::span<const float> peak_rows(int n=1)const{return {peaks,size_t(n)*peak_size};}

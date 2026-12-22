@@ -85,8 +85,8 @@ __global__ void packed_dense(const U* w,const U* x,U* y,int pitch,int step,int r
     int height=rows*gridDim.y;
     ds::Quant q{K,height,ds::mx8,data,data+height*K,nullptr,nullptr,nullptr};
     float acc[Batch]={};
-    // Extra unrolling on the five-row path hurts register occupancy.
-    constexpr int roll=Batch==5?1:2;
+    // Extra unrolling on the wider draft paths hurts register occupancy.
+    constexpr int roll=Batch>=5?1:2;
     #pragma unroll roll
     for(int k=lane*8;k<K;k+=256){
         float weights[8];

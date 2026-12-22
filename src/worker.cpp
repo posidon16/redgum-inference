@@ -613,9 +613,7 @@ int main(int argc,char** argv)try{
     auto single_prefix=std::move(prefix);
     const bool sampled_spec=verifier && verifier->head &&
         (!std::getenv("REDGUM_SAMPLED_SPEC") || enabled_option("REDGUM_SAMPLED_SPEC"));
-    auto rows=std::getenv("REDGUM_BATCH_ROWS");
-    const bool paired_drafts=streams && (!rows || std::string_view(rows)=="0") &&
-        (!std::getenv("REDGUM_PAIRED_DRAFT") || enabled_option("REDGUM_PAIRED_DRAFT"));
+    const bool paired_drafts=streams && spark::paired_drafts_enabled();
     while(std::getline(std::cin,line)){
         if(line=="quality" && std::getenv("DS_EXTRA_CHECKS") && !after_suite){
             source.transfers->commit();

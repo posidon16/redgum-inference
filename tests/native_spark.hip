@@ -151,12 +151,82 @@ void check_router(Memory& mem,State* a){
     }
     std::printf("PASS DSpark links, 7680 scores and 60 top-three selections including ties\n");
 }
+
+// Make both streams use some of the same experts, with unrelated inputs.
+// Exercise the full ten-state trunk and the shorter final projections.
+void check_paired_rows(Memory& mem,State* a){
+    std::mt19937 rng(5721);
+    constexpr int count=2*rows;
+    constexpr size_t bytes=count*sizeof(State);
+    auto peer=mem.take<State>(count);
+    auto norm=mem.take<float>(5120);
+    std::vector<float> scale(5120);
+    for(float& v:scale)v=(rng()%1024+32)/512.f;
+    check(hipMemcpy(norm,scale.data(),scale.size()*sizeof(float),hipMemcpyHostToDevice));
+    std::vector<State> input(count),other(count),expected(count),output(count);
+    auto value=[&]{return U((rng()%2)*32768+(119+rng()%10)*128+rng()%128);};
+    for(int span:{2,3,rows})for(int experts:{3,5,7,11,17,25,30}){
+        for(int j=0;j<count;j++){
+            auto& s=input[j];
+            for(auto& t:s.h)for(U& x:t)x=value();
+            for(U& x:s.ffn)x=value();
+            for(U& x:other[j].ffn)x=value();
+            for(float& x:s.pre)x=(rng()%123)/128.f;
+            for(float& x:s.post)x=(rng()%137)/128.f;
+            for(float& x:s.comb)x=(rng()%67)/128.f;
+            for(int k=0;k<3;k++)s.work.route.id[k]=(3*j+k)%experts;
+        }
+        auto id=[&](int i){return input[i/3].work.route.id[i%3];};
+        check(hipMemcpy(a,input.data(),bytes,hipMemcpyHostToDevice));
+        spark_gpu::twin_mapping<<<1,32>>>(a,3*span);
+        check(hipGetLastError());
+        check(hipMemcpy(output.data(),a,bytes,hipMemcpyDeviceToHost));
+        int used[count*3]{};
+        for(int j=0;j<6*span;j++){
+            int mapping=int(output[0].raw[j]);
+            int src=j<3*span?j:j+3*(rows-span);
+            if(!mapping)continue;
+            int first=(mapping&31)-1,second=(mapping>>5)-1;
+            if(first!=src || second>=count*3 ||
+               (second>=0 && (second<=first || id(second)!=id(first))))
+                throw std::runtime_error("invalid shared draft expert");
+            used[first]++;
+            if(second>=0)used[second]++;
+        }
+        for(int j=0;j<count*3;j++)
+            if(used[j]!=int(j/3%rows<span))throw std::runtime_error("draft destination count");
+
+        check(hipMemcpy(peer,other.data(),bytes,hipMemcpyHostToDevice));
+        check(hipMemcpy(a,input.data(),bytes,hipMemcpyHostToDevice));
+        for(int offset:{0,rows}){
+            verify::join(a+offset,peer+offset,span,nullptr);
+            verify::prepare_head<<<span,256>>>(a+offset,norm);
+        }
+        check(hipGetLastError());
+        check(hipMemcpy(expected.data(),a,bytes,hipMemcpyDeviceToHost));
+        check(hipMemcpy(a,input.data(),bytes,hipMemcpyHostToDevice));
+        spark_gpu::twin_finish<<<dim3(20,2*span),256>>>(a,peer,span);
+        spark_gpu::twin_norm<<<2*span,256>>>(a,norm,span);
+        check(hipGetLastError());
+        check(hipMemcpy(output.data(),a,bytes,hipMemcpyDeviceToHost));
+        for(int j=0;j<count;j++){
+            int source=j<span?j:rows+j-span;
+            const U* x=j<2*span?expected[source].x:input[j].x;
+            if(std::memcmp(output[j].x,x,sizeof(input[j].x)) ||
+               std::memcmp(output[j].h,expected[j].h,sizeof(input[j].h)) ||
+               std::memcmp(output[j].ffn,input[j].ffn,sizeof(input[j].ffn)))
+                throw std::runtime_error("paired draft output mismatch");
+        }
+    }
+    std::printf("PASS paired DSpark expert destinations and compact head inputs\n");
+}
 }
 
 int main()try{
     Memory mem;
-    auto a=mem.take<State>(rows);
+    auto a=mem.take<State>(2*rows);
     check_inputs(mem,a);
     check_router(mem,a);
+    check_paired_rows(mem,a);
     return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}

@@ -171,8 +171,8 @@ __global__ void pick(Device d,int t,float threshold){
     }
 }
 template<int B,int T,bool indexed=false>
-void select_path(Device d,const State* peer,int anchor,Stream s,float threshold){
-    for(int t=0;t<N;t++){
+void select_path(Device d,const State* peer,int anchor,Stream s,float threshold,int count=N){
+    for(int t=0;t<count;t++){
         constexpr int rows=indexed?2*draft_rows:V;
         strip<16,4,indexed><<<rows/64,128,0,s>>>(d,peer,anchor,t,threshold);
         pick<B,T,false,indexed><<<B,T,0,s>>>(d,t,threshold);
