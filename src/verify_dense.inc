@@ -122,23 +122,31 @@ struct AttentionWeights {
     int width,rows;
     unsigned from,to;
 };
-template<int N> __global__ void project_attention(State* a,AttentionWeights p){
-    int lane=threadIdx.x%32,row=blockIdx.x*4+threadIdx.x/32;
+template<int N,bool grouped=false> __global__ void project_attention(State* a,AttentionWeights p){
+    constexpr int waves=grouped?8:4;
+    int lane=threadIdx.x%32,row=blockIdx.x*waves+threadIdx.x/32;
     int g=blockIdx.y;
     Quant w{p.width,p.rows,ds::mx8,p.code[g],p.scale[g],nullptr,nullptr,nullptr};
+    // Keep the grouped output projection's row addresses invariant
+    // through the column loop. The scale covers 32 rows and 32 columns.
+    if constexpr(grouped){
+        w.q+=row*w.width;
+        w.sc+=(row/32)*(w.width/32);
+    }
     unsigned input=p.from+g*p.width*sizeof(U);
     unsigned output=p.to+g*p.rows*sizeof(U);
     float sums[N]={};
     #pragma unroll 4
     for(int col=lane*8;col<p.width;col+=256){
+        float v[8];
+        if constexpr(grouped)ds::native_coefficients<ds::mx8,true>(w,0,col,v);
         ds::NativeVec x[N];
         #pragma unroll
         for(int t=0;t<N;t++){
             auto src=reinterpret_cast<const U*>(reinterpret_cast<const B*>(a+t)+input);
             __builtin_memcpy(&x[t],src+col,sizeof(x[t]));
         }
-        float v[8];
-        ds::native_coefficients<ds::mx8,true>(w,row,col,v);
+        if constexpr(!grouped)ds::native_coefficients<ds::mx8,true>(w,row,col,v);
         #pragma unroll
         for(int i=0;i<8;i++){
             #pragma unroll
@@ -173,6 +181,10 @@ template<int N> void project_many(State* a,const Quant* w,unsigned from,unsigned
                 for(int i=0;i<count;i++){
                     p.code[i]=w[i].q;p.scale[i]=w[i].sc;
                     aligned&=!(reinterpret_cast<uintptr_t>(w[i].q)&7);
+                }
+                if constexpr(N==2){
+                    if(aligned && count==4 && w->width==4096 && w->rows%8==0)
+                        return project_attention<N,true><<<dim3(w->rows/8,count),256,0,s>>>(a,p);
                 }
                 if(aligned)return project_attention<N><<<dim3(w->rows/4,count),128,0,s>>>(a,p);
             }

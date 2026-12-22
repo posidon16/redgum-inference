@@ -90,13 +90,50 @@ void publish_next(Device d,const U* trial,int pos,int n,Stream s){
 __global__ void mix_rows(State* a,ds::Link link){
     ds::link_waves(a+blockIdx.y,link);
 }
+// The link and the two input projections read the same five-row
+// batch and write independent fields. Give each group its own blocks.
+// All positions use the original ordered FMAs and wave reduction.
+__global__ void draft_links_and_inputs(State* a,ds::Link link,const U* qa,const U* kv){
+    if(blockIdx.x<50){ds::link_waves<8,N>(a,link);return;}
+    int r=(blockIdx.x-50)*4+threadIdx.x/32;
+    bool key=r>=1280;
+    if(key)r-=1280;
+    int lane=threadIdx.x%32,rows=key?512:1280;
+    auto data=reinterpret_cast<const B*>(key?kv:qa);
+    ds::Quant q{H,rows,ds::mx8,data,data+rows*H,nullptr,nullptr,nullptr};
+    float acc[N]={};
+    #pragma unroll 1
+    for(int k=lane*8;k<H;k+=256){
+        float weights[8];
+        ds::native_coefficients<ds::mx8>(q,r,k,weights);
+        #pragma unroll
+        for(int t=0;t<N;t++){
+            ds::NativeVec x;
+            __builtin_memcpy(&x,a[t].x+k,16);
+            #pragma unroll
+            for(int j=0;j<8;j++)acc[t]=fmaf(weights[j],widen(x[j]),acc[t]);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<N;t++){
+        U y=narrow(ds::sum(acc[t]));
+        if(!lane)(key?a[t].key:a[t].qr)[r]=y;
+    }
+}
+static void draft_inputs(State* a,const Stage& l,Stream s){
+    if(packed_projection()){
+        draft_links_and_inputs<<<50+(1280+512)/4,128,0,s>>>(a,l.attn,l.qa,l.kv);
+        return;
+    }
+    mix_rows<<<dim3(50,N),128,0,s>>>(a,l.attn);
+    product_rows<H>(l.qa,a->x,a->qr,1280,s);
+    product_rows<H>(l.kv,a->x,a->key,512,s);
+}
 void attention(Device d,int layer,int anchor,Stream s){
     auto& l=d.l[layer];
     auto a=d.a;
     verify::prepare_head<<<N,256,0,s>>>(a,l.attn.norm);
-    mix_rows<<<dim3(50,N),128,0,s>>>(a,l.attn);
-    product_rows<H>(l.qa,a->x,a->qr,1280,s);
-    product_rows<H>(l.kv,a->x,a->key,512,s);
+    draft_inputs(a,l,s);
     verify::normalization<<<dim3(3,N),256,0,s>>>(a,l.qr_norm,l.kv_norm,l.attn);
     product_rows<1280>(l.qb,a->qr,d.query,16384,s,1,stride,16384);
     rotate_keys<<<N,512,0,s>>>(a->key,l.cache,anchor,stride,true);
@@ -109,16 +146,31 @@ __global__ void ff_input(State* a,const float* norm){
     a+=blockIdx.x;
     ds::collapse_norm_body(a,a->work.x,norm);
 }
-__global__ void draft_router(State* a,const float* w){
-    a+=blockIdx.y;
-    int e=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x&31;
+// The first 50 blocks read the link weights for all five rows.
+// The other blocks score independent experts. Preserve the lane
+// assignment, ordered FMAs and reduction tree of each dot product.
+__global__ void draft_links_and_scores(State* a,ds::Link link,const float* w){
+    if(blockIdx.x<50){
+        ds::link_waves<8,N>(a,link);
+        return;
+    }
+    int block=blockIdx.x-50;
+    a+=block/32;
+    int e=(block%32)*4+threadIdx.x/32,lane=threadIdx.x%32;
     float z=0;
+    #pragma unroll 16
     for(int i=lane;i<H;i+=32)z=fmaf(w[H*e+i],widen(a->work.x[i]),z);
     z=ds::sum(z);
     if(!lane)a->score[e]=z;
 }
-__global__ void rank_three(State* a,const float* bias){
-    a+=blockIdx.x;
+// Both operations need the previous grid's output. They write
+// disjoint parts of the row, so they can run in the same launch.
+__global__ void draft_balance_and_rank(State* a,ds::Link link,const float* bias){
+    if(blockIdx.x==0){
+        if(threadIdx.x<32)ds::balance_lane<true>(a,link);
+        return;
+    }
+    a+=blockIdx.y;
     int i=threadIdx.x;
     __shared__ float weights[128],scores[128];
     float z=a->score[i];
@@ -137,6 +189,10 @@ __global__ void rank_three(State* a,const float* bias){
         for(int j=0;j<3;j++)denom+=weights[route.id[j]];
         route.weights[i]=weights[route.id[i]]*(1.5f/(denom+1e-20f));
     }
+}
+static void route_draft(State* a,const Stage& l,Stream s){
+    draft_links_and_scores<<<50+32*N,128,0,s>>>(a,l.ffn,l.router);
+    draft_balance_and_rank<<<dim3(2,N),128,0,s>>>(a,l.ffn,l.bias);
 }
 // A draft layer routes five positions to three experts each. Each thread
 // owns one of these 15 assignments. Pack two matching destinations into
@@ -242,10 +298,7 @@ void experts(Device d,int layer,const State* peer,Stream s,bool grouped){
     if(grouped)verify::join_rows<false><<<dim3(20,N),256,0,s>>>(a,peer);
     else for(int i=0;i<N;i++)ds::residual<<<20,256,0,s>>>(a+i,peer[i].a,a[i].a);
     ff_input<<<N,256,0,s>>>(a,l.ffn.norm);
-    mix_rows<<<dim3(50,N),128,0,s>>>(a,l.ffn);
-    ds::balance<true><<<dim3(1,N),32,0,s>>>(a,l.ffn);
-    draft_router<<<dim3(32,N),128,0,s>>>(a,l.router);
-    rank_three<<<N,128,0,s>>>(a,l.bias);
+    route_draft(a,l,s);
     product_rows<H>(l.gu,a->work.x,a->gated,2*F,s);
     shared_act<<<dim3(F/128,N),128,0,s>>>(a,d.table);
     product_rows<F>(l.down,a->inner,a->shared,H,s);
