@@ -14,18 +14,8 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
         part[0]={0,pack[0].n};
         part[1]={pack[1].offset,pack[1].n};
     }
-    const bool mapped=direct_rows || paired;
     Assist waiting(buffers);
     Plan plans[Max];
-    auto drain=[&](int r,Slice prev){
-        auto& host=*run.cpu[r];auto& a=side[r];
-        host.drain();
-        if(mapped)return;
-        int j=0;
-        for(int t=prev.first;t<prev.first+prev.size;t++)
-            for(int i=0;i<plans[t].count;i++)
-                std::copy_n(host.y(j++),hidden,a.result+(t*chosen+i)*hidden);
-    };
     auto gather=[&](int r,Slice prev){
         auto& d=*run.c[r];auto& a=side[r];verify::Masks m{};
         for(int j=0;j<prev.size;j++)m.row[j]=plans[prev.first+j].mask;
@@ -74,10 +64,7 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             // Keep this slice's route off that dependency chain.
             if(waiting.jobs)waiting.compute(r,d,a.state+prev.first);
             verify::shared(a.state+base,width,d.layer[l],device_lut(d.hot.get()),d.stream);
-            if(pass){
-                run.watch.ranks[r].set("stagger_drain");
-                drain(r,prev);
-            }else{
+            if(!pass){
                 // The first group can pre-wake its CPU team once the
                 // local output projection finishes. The route completion
                 // event below still guards publication of the actual rows.
@@ -117,11 +104,16 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             auto& host=*run.cpu[r];auto& a=side[r];
             const u8* w[Max*chosen];const u16* x[Max*chosen];u16* out[Max*chosen];int rows=0;
             for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].count;i++){
-                if(mapped)out[rows]=a.result+(t*chosen+i)*hidden;
+                out[rows]=a.result+(t*chosen+i)*hidden;
                 w[rows]=plans[t].ptr[r][i];x[rows++]=side[0].post[t].x;
             }
-            if(rows)host.submit_rows(rows,w,x,mapped?out:nullptr);
-            else host.disarm();
+            // The two slices own disjoint inputs, results and plans.
+            // Reuse the host job descriptor only after its workers finish.
+            auto publish=[&]{
+                if(rows)host.submit_rows(rows,w,x,out);
+                else host.disarm();
+            };
+            if(!pass)publish();
             extra.begin(r);
             verify::Group g{};g.state=a.state;
             for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].local;i++){
@@ -129,10 +121,18 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
                 g.weights[g.count++]=extra.resolve(r,d,plans[t].ids[i]);
             }
             verify::repeated(g,device_lut(d.hot.get()),3,d.stream);
+            // Queue this slice's GPU work while the other slice finishes
+            // on the CPU. Its gather must remain after the host fence.
+            // Scheduling idea from wanga10000's WANGA_SPEED_4.
+            if(pass){
+                run.watch.ranks[r].set("stagger_drain");
+                host.drain();
+                publish();
+            }
             if(!defer)extra.compute(r,d,a.state+base);
             if(pass)gather(r,prev);
             if(pass==2*layers-1){
-                drain(r,part[1]);
+                host.drain();
                 gather(r,part[1]);
             }
         },false);
