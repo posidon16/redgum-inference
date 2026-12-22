@@ -84,6 +84,7 @@ void check_shortlist(Memory& gpu,int rank,ds::State* a,ds::Quant* q){
         if(mode==2)ok(hipMemcpy(transitions,markov.data(),markov.size()*sizeof(U),hipMemcpyHostToDevice));
         float threshold=mode==1?1.f:0.f;
         for(auto& v:scores)v=mode==2?float(rng()%10000)/1000:0;
+        std::array<float,3*peak_blocks> scratch[batch]{};
         for(int indexed=0;indexed<2;indexed++){
             for(int r=0;r<2;r++){
                 for(int t=0;t<batch;t++){
@@ -100,6 +101,14 @@ void check_shortlist(Memory& gpu,int rank,ds::State* a,ds::Quant* q){
             else test_walk(d,peer,95,nullptr,peak_walk,threshold);
             ok(hipMemcpy(path[indexed].data(),d.path,batch*sizeof(int),hipMemcpyDeviceToHost));
             ok(hipMemcpy(gap[indexed].data(),d.margin,batch*sizeof(float),hipMemcpyDeviceToHost));
+            if(indexed && !mode)for(int t=0;t<batch;t++){
+                ok(hipMemcpy(scratch[t].data(),a[t].raw,sizeof scratch[t],hipMemcpyDeviceToHost));
+                for(int i=0;i<peak_blocks;i++){
+                    if(scratch[t][i]!=0 || scratch[t][i+peak_blocks]!=0 ||
+                       scratch[t][i+2*peak_blocks]!=ids[i*(draft_rows/peak_blocks)])
+                        throw std::runtime_error("indexed draft peak groups differ");
+                }
+            }
         }
         if(path[0]!=path[1] || gap[0]!=gap[1] || (mode<2 && path[0][0]!=ids.front()))
             throw std::runtime_error("indexed draft walk mismatch");

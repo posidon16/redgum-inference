@@ -58,6 +58,12 @@ void repeated_experts(std::mt19937& rng){
         for(int j=0;j<4;j++)p[j]=B(112+rng()%16);
     }
     auto bank=gpu.copy(weights);
+    auto staged=gpu.copy(std::vector<B>(weights.size()));
+    hipStream_t tx{};
+    hipEvent_t input{},output{};
+    check(hipStreamCreateWithFlags(&tx,hipStreamNonBlocking));
+    check(hipEventCreateWithFlags(&input,hipEventDisableTiming));
+    check(hipEventCreateWithFlags(&output,hipEventDisableTiming));
     std::vector<float> lut(65536);
     for(int i=0;i<65536;i++){
         auto g=std::fmin(10.f,fp(U(i)));
@@ -85,9 +91,37 @@ void repeated_experts(std::mt19937& rng){
             check(hipMemcpy(test.data(),state,bytes,hipMemcpyDeviceToHost));
             if(std::memcmp(ref.data(),test.data(),bytes))
                 throw std::runtime_error("repeated expert dispatch mismatch");
+
+            check(hipMemcpy(state,initial.data(),bytes,hipMemcpyHostToDevice));
+            check(hipMemsetAsync(staged,0,weights.size(),tx));
+            for(int e=0;e<6;e++){
+                verify::Group part{};part.state=state;
+                auto offset=e*M::unit;
+                for(int i=0;i<group.count;i++)if(group.weights[i]==bank+offset){
+                    part.loc[part.count]=group.loc[i];
+                    part.weights[part.count++]=staged+offset;
+                }
+                if(!part.count)continue;
+                auto copy=[&](int begin,int end){
+                    check(hipMemcpyAsync(staged+offset+begin,bank+offset+begin,end-begin,
+                                         hipMemcpyDeviceToDevice,tx));
+                };
+                copy(0,2*M::matrix);
+                check(hipEventRecord(input,tx));
+                copy(2*M::matrix,M::unit);
+                check(hipEventRecord(output,tx));
+                check(hipStreamWaitEvent(nullptr,input,0));
+                verify::repeated(part,table,limit,nullptr,output);
+            }
+            check(hipMemcpy(test.data(),state,bytes,hipMemcpyDeviceToHost));
+            if(std::memcmp(ref.data(),test.data(),bytes))
+                throw std::runtime_error("phased expert dispatch mismatch");
         }
     }
-    puts("PASS grouped MXFP4 experts, sparse and repeated assignments");
+    check(hipStreamDestroy(tx));
+    check(hipEventDestroy(input));
+    check(hipEventDestroy(output));
+    puts("PASS grouped MXFP4 experts, sparse, repeated and phased assignments");
 }
 void run(int width,int format,std::mt19937& rng){
     Buffers gpu;

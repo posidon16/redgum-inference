@@ -2,11 +2,12 @@
 // subgroup A the GPUs run attention for B in the same layer. While the
 // CPU works on B the GPUs can start A in the following layer. The last
 // gather of each subgroup is ordered before that subgroup's next join.
-template<class Source> void stagger(int n,Source& source,std::span<const Segment> pack={}){
+template<class Source> void stagger(int n,Source& source,std::span<const Segment> pack={},bool overlap_assist=false){
     require(n>=2 && n<=6 && (run.c[0]->mode&256) && (run.c[1]->mode&256),
             "staggered verifier configuration");
     struct Slice{int first,size;};
     Slice part[2]={{0,n/2},{n/2,n-n/2}};
+    Assist waiting(buffers);
     Plan plans[Max];
     auto drain=[&](int r,Slice prev){
         auto& host=*run.cpu[r];auto& a=side[r];
@@ -59,6 +60,10 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             d.await_peer(*run.c[1-r],0);
             verify::route(a.state+base,side[1-r].state+base,width,d.layer[l],a.published+base,d.route_opt,d.stream);
             HIP_OK(hipEventRecord(d.completed,d.stream));
+            // The previous slice uses disjoint state. It must finish
+            // before its gather, and record used before the next upload.
+            // Keep this slice's route off that dependency chain.
+            if(waiting.jobs)waiting.compute(r,d,a.state+prev.first);
             verify::shared(a.state+base,width,d.layer[l],device_lut(d.hot.get()),d.stream);
             if(pass){
                 run.watch.ranks[r].set("stagger_drain");
@@ -88,6 +93,7 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             if(pack.empty())extra.select(plans+base,width,6,2,1,heat);
             else extra.select(plans+base,width,assist_min,assist_max,1,heat,second_min);
         }
+        bool defer=overlap_assist && extra.jobs && pass+1<2*layers;
         if(trace_cost){
             const u8* seen[Max*chosen];int different=0;
             for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].count;i++){
@@ -114,13 +120,15 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
                 g.weights[g.count++]=extra.resolve(r,d,plans[t].ids[i]);
             }
             verify::repeated(g,device_lut(d.hot.get()),3,d.stream);
-            extra.compute(r,d,a.state+base);
+            if(!defer)extra.compute(r,d,a.state+base);
             if(pass)gather(r,prev);
             if(pass==2*layers-1){
                 drain(r,part[1]);
                 gather(r,part[1]);
             }
         },false);
+        if(defer)waiting=extra;
+        else waiting.jobs=0;
         if(trace_cost)cost.tick(cost.experts);
     }
 }

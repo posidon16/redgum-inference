@@ -200,7 +200,7 @@ template<bool down,int max_group> __global__ void reuse(Group g,const float* tab
     if constexpr(max_group>=2)if(g.loc[blockIdx.y]>=64){apply_rows<down,2>(g,table);return;}
     apply_rows<down,1>(g,table);
 }
-void repeated(const Group& src,const float* table,int max_rows,Stream s){
+void repeated(const Group& src,const float* table,int max_rows,Stream s,hipEvent_t down_ready){
     if(!src.count)return;
     Group g{};g.state=src.state;
     int n[36]{};
@@ -216,6 +216,7 @@ void repeated(const Group& src,const float* table,int max_rows,Stream s){
     for(int j=0;j<g.count;j++)if(n[j]>largest)largest=n[j];
     auto launch=[&]<int limit>(){
         reuse<false,limit><<<dim3(F/(expert_waves*gate_rows),g.count),32*expert_waves,0,s>>>(g,table);
+        if(down_ready)GPU(hipStreamWaitEvent(s,down_ready,0));
         reuse<true,limit><<<dim3(D/(expert_waves*down_rows),g.count),32*expert_waves,0,s>>>(g,table);
     };
     if(largest==1)launch.template operator()<1>();

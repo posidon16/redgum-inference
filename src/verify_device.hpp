@@ -49,7 +49,9 @@ void first(ds::State*,int,const ds::Layer&,ds::Stream,bool ready=false);
 void shared(ds::State*,int,const ds::Layer&,const float*,ds::Stream);
 void parallel_outputs(ds::State*,int,const ds::Layer&,ds::Stream);
 void parallel_head(ds::State*,int,const float*,const ds::Quant&,ds::Stream);
-void repeated(const Group&,const float*,int,ds::Stream);
+// If down_ready is supplied only the input matrices need to be ready
+// when this call starts. The stream waits before the first down read.
+void repeated(const Group&,const float*,int,ds::Stream,hipEvent_t down_ready=nullptr);
 void issue(Group,const float*,ds::Stream);
 void outputs(ds::State*,const ds::Layer&,int,ds::Stream);
 void head(ds::State*,const float*,ds::Quant,int,ds::Stream);
@@ -74,7 +76,8 @@ struct Segment {
 void cache_packed(ds::State*,ds::Index*,Undo*,const Segment*,int,const ds::Layer&,ds::Stream);
 void cache(ds::State*,ds::Index*,Undo*,int,int,const ds::Layer&,ds::Stream,int offset=0);
 // The same state and index slots must visit every layer in order in one stream.
-void cache_sequence(ds::State*,ds::Index*,Undo*,int,int,const ds::Layer&,ds::Stream,int offset=0);
+void cache_sequence(ds::State*,ds::Index*,Undo*,int,int,const ds::Layer&,ds::Stream,
+                    int offset=0,bool joint=false);
 void save(Undo*,Ends,int,int,ds::Stream);
 void commit(Undo*,Ends,int,int,int,ds::Stream);
 }

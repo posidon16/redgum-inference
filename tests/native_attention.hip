@@ -66,6 +66,37 @@ int main()try{
         }
         compare(n,positions,ratio,maxkeys);
     }
+    float* sinks=nullptr;
+    check(hipMalloc(&sinks,32*sizeof(float)));
+    auto joint=[&](int n,int p,int ratio){
+        int keys=std::min(128,p+n)+(ratio?std::min(512,(p+n)/ratio):0);
+        for(int test=0;test<2;test++){
+            check(hipMemcpy(a,input.data(),bytes,hipMemcpyHostToDevice));
+            if(test)verify::joint_values<<<dim3(16,2,n),256>>>(a,sinks,p,ratio);
+            else{
+                verify::probabilities<<<dim3(32,n),256>>>(a,sinks,p,ratio);
+                if(keys<512)verify::values_group<2,16><<<dim3(16,16,n),32>>>(a,p,ratio);
+                else verify::values_group<2,64><<<dim3(16,16,n),32>>>(a,p,ratio);
+            }
+            check(hipGetLastError());
+            check(hipMemcpy((test?got:ref).data(),a,bytes,hipMemcpyDeviceToHost));
+        }
+        // The old path stores probabilities in score scratch. The new
+        // one must preserve the incoming scores and every unused byte.
+        for(int t=0;t<n;t++)std::memcpy(ref[t].logits,input[t].logits,sizeof ref[t].logits);
+        if(std::memcmp(got.data(),ref.data(),bytes))throw std::runtime_error("joint values differ");
+        count++;
+    };
+    for(float scale:{1.f,32.f}){
+        for(auto& a:input)for(float& z:a.logits)z=scale*float(int(random()%65536)-32768)/8192.f;
+        check(hipMemcpy(sinks,input.front().logits,32*sizeof(float),hipMemcpyHostToDevice));
+        // All active counts from 1 to 640, including the dispatch cutoff.
+        for(int p=0;p<128;p+=6)joint(6,p,0);
+        for(int p=0;p<1024;p+=6)joint(6,p,2);
+        for(int ratio:{0,1,2})for(int n=1;n<=6;n++)
+            for(int p:{1,125,254,380,414,415,416,636,1024,262138})joint(n,p,ratio);
+    }
+    check(hipFree(sinks));
     check(hipFree(a));
     std::printf("PASS %d grouped attention cases with one to six positions\n",count);
     return 0;

@@ -2,6 +2,7 @@
 #include "runner.hpp"
 #include "verify_device.hpp"
 #include <span>
+#include <type_traits>
 #include "assist.hpp"
 #include "expert_reads.hpp"
 
@@ -235,8 +236,9 @@ public:
         propose(tokens,source);
         return keep(pending);
     }
-    template<class Source>void propose(std::span<const int> tokens,Source& source,bool draft_schedule=false,
-                                        std::span<const Segment> pack={},bool sampled_draft=false){
+    template<class Source,class OnScores=std::nullptr_t>
+    void propose(std::span<const int> tokens,Source& source,bool draft_schedule=false,
+                 std::span<const Segment> pack={},bool sampled_draft=false,OnScores on_scores=nullptr){
         ++score_epoch;
         // Sampling and known input appends can consume complete logits.
         // When the host treats denormals as zero, retain its original scan.
@@ -308,7 +310,7 @@ public:
         ExpertReads reads;
         const bool anticipate=sampled_draft && overlap && pack.empty() && balance && assist_store &&
                               estimated && run.cpu[0]->supports_partial() && run.cpu[1]->supports_partial();
-        if(n>=split_min && pack.empty())stagger(n,source);
+        if(n>=split_min && pack.empty())stagger(n,source,{},sampled_draft);
         else if(pipeline && n==4 && pack.size()==4)stagger(n,source,pack);
         else for(int l=0;l<layers;l++){
             using Time=std::chrono::steady_clock;
@@ -352,7 +354,7 @@ public:
                         verify::cache_sequence(a.state+p.offset,a.index+p.offset,a.undo+i,p.pos,p.n,layer,d.stream);
                     }
                 }else if(version>=8 && inputs && (d.mode&256))
-                    verify::cache_sequence(a.state,a.index,a.undo,start,n,d.layer[l],d.stream);
+                    verify::cache_sequence(a.state,a.index,a.undo,start,n,d.layer[l],d.stream,0,sampled_draft);
                 else for(int t=0;t<n;t++){
                     auto s=a.state+t;
                     auto layer=d.layer[l];layer.idx=a.index+t;
@@ -410,7 +412,7 @@ public:
                 plans[t]=source.at(start+t,run,l,route);
                 require(plans[t].local+plans[t].count==chosen,"missing assignment");
             }
-            Assist extra(buffers);
+            Assist extra(buffers,sampled_draft);
             if(balance){
                 extra.redirect(assist_store,l,plans,side[0].post,n);
                 // Only lower the threshold on the ordinary draft check.
@@ -589,7 +591,14 @@ public:
         });
         if(n>=4 && wide_wait>=0)
             for(int r=0;r<2;r++)run.cpu[r]->exchange_wait(old_wait[r]);
-        for(int t=0;t<n;t++){
+        if constexpr(!std::is_same_v<OnScores,std::nullptr_t>)on_scores();
+        if(sampled_draft){
+            // Scores are host-visible after the join above. Check every row
+            // (including rejected suffixes) while the draft keys are in flight.
+            run.both([&](int r){
+                for(int t=r;t<n;t+=2)top[t]=top_id(logits(0,t),logits(1,t));
+            },false);
+        }else for(int t=0;t<n;t++){
             int i=t*verify::peak_parts;
             top[t]=compact ? verify::winner(side[0].peaks+i,side[1].peaks+i,verify::peak_parts)
                            : top_id(logits(0,t),logits(1,t));

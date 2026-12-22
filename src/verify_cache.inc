@@ -364,7 +364,7 @@ void cache_packed(State* a,Index* ix,Undo* undo,const Segment* segments,int coun
     if(keys<512)values_group<2,16><<<dim3(16,16,n),32,0,s>>>(a,positions,ratio);
     else values_group<2,64><<<dim3(16,16,n),32,0,s>>>(a,positions,ratio);
 }
-static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,int offset,bool sequence){
+static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,int offset,bool sequence,bool joint=false){
     int ratio=l.index<2?0:l.index<20?2:1;
     store_window<<<n,512,0,s>>>(a,l.ring,start,ratio);
     update_history(a,ix,undo,start,n,l,s,offset,ratio);
@@ -377,6 +377,12 @@ static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::L
     int groups=keep?16:(keys+7)/8;
     prepare<<<dim3(32+groups,n),512,0,s>>>(a,ix,undo,l.ring,l.compressed,l.index,ratio,start,n,offset);
     score_group<4,4,4><<<dim3((keys+31)/32,8,n),128,0,s>>>(a,start,ratio);
+    // At full length the extra normalization work costs more than
+    // the saved round trip. Retain the two launches for longer lists.
+    if(joint && keys<=544){
+        joint_values<<<dim3(16,2,n),256,0,s>>>(a,l.sink,start,ratio);
+        return;
+    }
     probabilities<<<dim3(32,n),256,0,s>>>(a,l.sink,start,ratio);
     if(keys<512)values_group<2,16><<<dim3(16,16,n),32,0,s>>>(a,start,ratio);
     else values_group<2,64><<<dim3(16,16,n),32,0,s>>>(a,start,ratio);
@@ -384,7 +390,8 @@ static void cache_impl(State* a,Index* ix,Undo* undo,int start,int n,const ds::L
 void cache(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,int offset){
     cache_impl(a,ix,undo,start,n,l,s,offset,false);
 }
-void cache_sequence(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,int offset){
-    cache_impl(a,ix,undo,start,n,l,s,offset,true);
+void cache_sequence(State* a,Index* ix,Undo* undo,int start,int n,const ds::Layer& l,Stream s,
+                    int offset,bool joint){
+    cache_impl(a,ix,undo,start,n,l,s,offset,true,joint);
 }
 }

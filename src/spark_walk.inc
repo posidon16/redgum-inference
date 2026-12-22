@@ -74,18 +74,8 @@ void walk_grouped(Device d,const State* peer,int anchor,Stream s,float threshold
         top_two<true,stop><<<1,256,0,s>>>(d,t,threshold);
     }
 }
-// Every lane fetches its own contiguous logit once. The wave then
-// performs each full transition dot in the original arithmetic order.
-template<int Rows,int Unroll,bool indexed=false> __global__ void strip(Device d,const State* peer,int anchor,int t,float threshold){
-    constexpr int half=indexed?draft_rows:V/2;
-    static_assert(half%Rows==0 && Rows<=32);
-    if(t && d.margin[t-1]<threshold)return;
-    int first=(blockIdx.x*(blockDim.x/32)+threadIdx.x/32)*Rows;
-    if(first>=2*half)return;
-    int lane=threadIdx.x&31;
-    const float* z=first<half?d.a[t].logits+first:peer[t].logits+(first-half);
-    int token=indexed && lane<Rows?d.indices[first+lane]:0;
-    float bias=lane<Rows?z[lane]:0.f;
+template<int Rows,int Unroll,bool indexed>
+__device__ __forceinline__ float transition_dot(Device d,int anchor,int t,int lane,int first,int token){
     int prev=t?d.path[t-1]:anchor;
     using Vec=U __attribute__((ext_vector_type(8)));
     Vec a;
@@ -105,6 +95,22 @@ template<int Rows,int Unroll,bool indexed=false> __global__ void strip(Device d,
         float final=__shfl(score,0,32);
         if(j==lane)result=final;
     }
+    return result;
+}
+
+// Every lane fetches its own contiguous logit once. The wave then
+// performs each full transition dot in the original arithmetic order.
+template<int Rows,int Unroll,bool indexed=false> __global__ void strip(Device d,const State* peer,int anchor,int t,float threshold){
+    constexpr int half=indexed?draft_rows:V/2;
+    static_assert(half%Rows==0 && Rows<=32);
+    if(t && d.margin[t-1]<threshold)return;
+    int first=(blockIdx.x*(blockDim.x/32)+threadIdx.x/32)*Rows;
+    if(first>=2*half)return;
+    int lane=threadIdx.x&31;
+    const float* z=first<half?d.a[t].logits+first:peer[t].logits+(first-half);
+    int token=indexed && lane<Rows?d.indices[first+lane]:0;
+    float bias=lane<Rows?z[lane]:0.f;
+    float result=transition_dot<Rows,Unroll,indexed>(d,anchor,t,lane,first,token);
     if(lane<Rows)d.scores[t*V+first+lane]=result+bias;
 }
 template<int Rows,int Unroll,int T>
@@ -198,8 +204,41 @@ void indexed_head(Device d,ds::Quant w,int r,Stream s){
     verify::prepare_head<<<N,256,0,s>>>(d.a,d.outnorm);
     indexed_projection<<<draft_rows/4,128,0,s>>>(d.a,w,d.indices+r*draft_rows,r*V/2);
 }
+// Each of the original 256 partial reductions compares 128 entries
+// per rank. Preserve those groups and the runner-up for confidence
+// calculations, without writing and reading a second score vector.
+__global__ void indexed_peaks(Device d,const State* peer,int anchor,int t,float threshold){
+    constexpr int rows=16,waves=16,per_rank=rows*waves/2;
+    static_assert(draft_rows==per_rank*peak_blocks);
+    if(t && d.margin[t-1]<threshold)return;
+    int i=threadIdx.x,lane=i&31,wave=i>>5;
+    bool right=wave>=waves/2;
+    int base=blockIdx.x*per_rank+(wave%(waves/2))*rows;
+    int at=base+(right?draft_rows:0);
+    int id=lane<rows?d.indices[at+lane]:0;
+    float bias=lane<rows?(right?peer:d.a)[t].logits[base+lane]:0.f;
+    float score=transition_dot<rows,8,true>(d,anchor,t,lane,at,id);
+    Leaders v{score+bias,-__builtin_inff(),id};
+    v=combine<rows>(v);
+    __shared__ Leaders best[waves];
+    if(!lane)best[wave]=v;
+    __syncthreads();
+    if(i<32){
+        if(i<waves)v=best[i];
+        v=combine<waves>(v);
+        if(!i){
+            float* tmp=d.a[t].raw;
+            tmp[blockIdx.x]=v.first;
+            tmp[blockIdx.x+peak_blocks]=v.second;
+            tmp[blockIdx.x+2*peak_blocks]=float(v.id);
+        }
+    }
+}
 void indexed_walk(Device d,const State* peer,int anchor,Stream s,float threshold){
-    select_path<peak_blocks,128,true>(d,peer,anchor,s,threshold);
+    for(int t=0;t<N;t++){
+        indexed_peaks<<<peak_blocks,512,0,s>>>(d,peer,anchor,t,threshold);
+        pick<peak_blocks,peak_blocks,true><<<1,peak_blocks,0,s>>>(d,t,threshold);
+    }
 }
 
 void test_walk(Device d,const State* peer,int anchor,Stream s,int variant,float threshold){

@@ -221,11 +221,14 @@ public:
         const bool markers=!sampled && chat_cache && chat_cache->may_preview();
         if(markers)count=TurnMarkers::shape(std::span<int>(ids+1,count));
         Placement view{source,int(run.tokens.size())};
-        block.propose(std::span<const int>(ids,count+1),view,true,{},sampled);
 #ifdef FLASH_SPARK
         const bool stage=head && guide.applicable() && head->can_stage();
-        if(stage)head->stage_keys(view.start,count+1);
 #endif
+        block.propose(std::span<const int>(ids,count+1),view,true,{},sampled,[&]{
+#ifdef FLASH_SPARK
+            if(stage)head->stage_keys(view.start,count+1);
+#endif
+        });
         if(markers){
             int extra=TurnMarkers::extra(std::span<const int>(ids+1,count),
                                          std::span<const int>(block.top,count));
