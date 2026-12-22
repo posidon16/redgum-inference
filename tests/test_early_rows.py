@@ -92,6 +92,32 @@ int main(){
         for(int t=0;t<n;t++)
             assert(std::equal(original[t].begin(),original[t].begin()+rows,team->y(t)));
     }
+    // A known prompt slice can schedule all six experts for six
+    // tokens. Interleave the destination rows to detect adjacent writes.
+    constexpr int capacity=6*chosen;
+    const u16* batch[capacity];
+    const u8* experts_for_row[capacity];
+    u16* out[capacity];
+    std::vector<u16> mapped(2*capacity*hidden),expected(capacity*hidden);
+    for(int j=0;j<capacity;j++){
+        batch[j]=inputs[j%4];
+        experts_for_row[j]=bank[(j/2)%4];
+        out[j]=mapped.data()+2*j*hidden;
+    }
+    for(int n:{6,17,31,capacity}){
+        std::fill(mapped.begin(),mapped.end(),0xface);
+        team->submit_rows(n,experts_for_row,batch);
+        team->drain();
+        for(int j=0;j<n;j++)std::copy_n(team->y(j),hidden,expected.data()+j*hidden);
+        team->arm();
+        team->submit_rows(n,experts_for_row,batch,out);
+        team->drain();
+        for(int j=0;j<n;j++){
+            assert(std::equal(out[j],out[j]+hidden,expected.data()+j*hidden));
+            assert(std::all_of(out[j]+hidden,out[j]+2*hidden,[](u16 v){return v==0xface;}));
+        }
+        for(int j=n;j<capacity;j++)assert(*out[j]==0xface);
+    }
     // Destroying a team with a pending prediction must also release sleepers.
     team->read_ahead(1,wrong);
 }

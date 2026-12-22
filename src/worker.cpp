@@ -767,10 +767,17 @@ int main(int argc,char** argv)try{
             auto ids=std::span<const int>(job.ids).first(n);
             int start=int(run.tokens.size());
             if(start<n){
+                auto alone=[&]{
+                    return !streams || std::none_of(std::begin(streams->jobs),std::end(streams->jobs),
+                               [&](auto& peer){return peer.active && &peer!=&job;});
+                };
                 if(images.end>start){
                     require(!(start&1),"partial vision history");
                     best=batch.forward(ids,grouped,start,prefix,&images,n<job.length());
-                }else if(prefix && n-start<=150 && n==job.length()){
+                }else if(prefix && n==job.length() &&
+                         (n-start<=150 || (!start && known && n<256))){
+                    // Fresh prompts below the batched prefill minimum can
+                    // also use known rows. Keep the cached suffix cutoff.
                     auto rows=std::span<const int>(ids).subspan(start);
 #ifdef FLASH_CLAMP
                     place_producers(true);
@@ -778,12 +785,16 @@ int main(int argc,char** argv)try{
                     bool boost=reused>0 && prompt_team[0];
                     if(boost)switch_team();
                     source.layer_moves=layer_moves;
-                    const bool share=known && boost && reuse && carry && temp==0 && rows.size()>=7;
+                    // A new solo prompt can use spare expert slots across
+                    // its own slices. Start empty even after a short turn.
+                    const bool fresh=!start && !reused && prompt_team[0] && alone();
+                    const bool share=known && reuse && rows.size()>=7 &&
+                                     (fresh || (boost && carry && temp==0));
                     if(share){
                         require(!source.transfers->cache && !known->borrowed,"append scratch already in use");
                         bool lend=allow_lending && AssistStore::fits(n,max_tokens,prefix->protects_history());
                         bridge=lend && reuse->extended();
-                        if(bridge && previous)reuse->resume(&source.heat);
+                        if(bridge && previous && !fresh)reuse->resume(&source.heat);
                         else reuse->reset(lend?&source.heat:nullptr);
                         known->borrowed=reuse.get();
                     }
@@ -791,6 +802,9 @@ int main(int argc,char** argv)try{
                         // Keep both groups occupied when closing a short turn.
                         int n=std::min<int>(12,rows.size());
                         if(rows.size()>=14 && rows.size()<=24)n=int(rows.size()/2);
+                        // Check the memory margin and stop flag before
+                        // crossing the next 128-token boundary.
+                        if(run.tokens.size()/128!=(run.tokens.size()+n)/128)source.guard.check();
                         best=known->append(source,rows.first(n),n==int(rows.size()));
                         rows=rows.subspan(n);
                     }
@@ -809,9 +823,7 @@ int main(int argc,char** argv)try{
                 }else if(n>=256){
                     if(start&1){run.step(ids[start],source,false);start++;}
                     std::span<const int> next;
-                    if(streams && job.length()-n>150 && chunk==batch.capacity &&
-                       std::none_of(std::begin(streams->jobs),std::end(streams->jobs),
-                                    [&](auto& peer){return peer.active && &peer!=&job;}))
+                    if(streams && job.length()-n>150 && chunk==batch.capacity && alone())
                         next=job.ids;
                     best=batch.forward(ids,grouped,start,prefix,nullptr,n<job.length(),next);
                 }else for(int i=start;i<n;i++){
