@@ -31,7 +31,7 @@ template<int K,int N,int M,bool packed=mx::packed,int gate_count=gate_rows> __de
             int offset_bytes=K==D ? (m%gate_count)*Layout::gate+(m/gate_count)*Layout::matrix
                                   : m*Layout::down;
             auto p=w+offset_bytes+(b/32)*Layout::tile;
-            if constexpr(packed && N<=2 && M==4){
+            if constexpr(packed && ((N<=2 && M==4) || (K==F && N==1 && M==8))){
                 if(n==32){
                     // A scale is shared across 32 MXFP4 weights. Generate two
                     // lookup tables for the high and next byte of each FP32 value.

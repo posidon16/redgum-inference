@@ -268,23 +268,25 @@ void gather(State* a,int n,Masks masks,const U* cold,Stream s){
 #include "verify_experts.inc"
 
 namespace verify {
-// After resident groups have consumed their gates, each wave
-// shares one input across two adjacent down rows. Output indices
-// remain in the original tail and are gathered only after this kernel.
+// Each wave shares one input across eight adjacent down rows. The
+// last 128 inputs occupy four lanes per row, using all 32 lanes.
+constexpr int tail_rows=8,tail_waves=2;
 __global__ void down_tail(ds::State* a,Partial p,const byte* pool,const ds::U* input){
-    int j=blockIdx.y,row=blockIdx.x*8+(threadIdx.x/32)*2;
+    int j=blockIdx.y,row=(blockIdx.x*tail_waves+threadIdx.x/32)*tail_rows;
     int lane=threadIdx.x%32,loc=p.location[j];
     auto w=pool+(p.slot[j]*(D-p.first)+row)*mx::Active::down;
     const ds::U* x[1]={input+j*F};
-    ds::U y[2][1];
-    dot_rows<F,1,2>(w,x,lane,y);
+    ds::U y[tail_rows][1];
+    dot_rows<F,1,tail_rows>(w,x,lane,y);
     if(!lane){
-        a[loc/6].all[loc%6][p.first+row]=y[0][0];
-        a[loc/6].all[loc%6][p.first+row+1]=y[1][0];
+        #pragma unroll
+        for(int m=0;m<tail_rows;m++)a[loc/6].all[loc%6][p.first+row+m]=y[m][0];
     }
 }
 void finish_partial(ds::State* a,Partial p,const byte* pool,const ds::U* x,ds::Stream s){
-    down_tail<<<dim3((D-p.first)/8,p.rows),128,0,s>>>(a,p,pool,x);
+    constexpr int block=tail_rows*tail_waves;
+    if(p.first<0 || p.first>=D || (D-p.first)%block)throw std::runtime_error("unaligned expert split");
+    down_tail<<<dim3((D-p.first)/block,p.rows),tail_waves*32,0,s>>>(a,p,pool,x);
 }
 // Turn a finite FP32 score into an order-preserving key. Collapse both
 // zeros and rank NaN or infinity above all finite scores for rejection.

@@ -2,6 +2,8 @@
 #include "trunk.h"
 #include "verify_device.hpp"
 #include "mx_layout.h"
+#include "expert.hpp"
+#include "prefill.h"
 #include "batch.h"
 #include "bf16_head.hpp"
 #include <bit>
@@ -13,6 +15,7 @@
 #include <vector>
 
 namespace ds {
+void projected_gate(const B*,const U*,U*,U*,int,Stream);
 void runpanel(const U*,const U*,U*,U*,U*,int,int,int,int,int,int,Stream);
 }
 namespace verify {
@@ -45,6 +48,56 @@ U bf(float x){
     return (v+32767+((v>>16)&1))>>16;
 }
 float fp(U v){return std::bit_cast<float>(unsigned(v)<<16);}
+// Use checkpoint indices, independent of the layout used by pack().
+template<int K> void check_expert_layout(std::mt19937& rng){
+    static_assert(K==5120 || K==1152);
+    constexpr int n=K==5120?2304:5120;
+    constexpr int stride=K==5120?mx::Active::gate:mx::Active::down;
+    std::vector<B> codes(K/2),scale(K/32),packed(n*stride);
+    std::vector<U> reference(n*K),actual(n*K),inputs(64*K);
+    for(auto& x:inputs)x=bf(float(int(rng()%16385)-8192)/4096);
+    flash::Input<K> x;
+    x.set(inputs.data());
+    constexpr float magnitudes[]={0,.5f,1,1.5f,2,3,4,6};
+    for(int row=0;row<n;row++){
+        for(auto& c:codes)c=B(rng());
+        for(int j=0;j<K/32;j++){
+            bool tail=K==1152 && j>=32;
+            scale[j]=tail?B(104+rng()%36):B(112+rng()%16);
+        }
+        auto w=packed.data()+row*stride;
+        flash::pack<K>({codes.data(),scale.data()},w);
+        float lane[32]{};
+        for(int k=0;k<K;k++){
+            int q=(codes[k/2]>>(4*(k%2)))&15;
+            float v=std::ldexp(magnitudes[q&7],int(scale[k/32])-127);
+            if(q&8)v=-v;
+            reference[row*K+k]=bf(v);
+            int j=(k/32)%32;
+            lane[j]=std::fma(v,fp(inputs[k]),lane[j]);
+        }
+        for(int d=16;d;d/=2)for(int i=0;i<d;i++)lane[i]+=lane[i+d];
+        if(std::bit_cast<unsigned>(lane[0])!=std::bit_cast<unsigned>(flash::dot(w,x)))
+            throw std::runtime_error("MXFP4 CPU product vs checkpoint");
+    }
+    Buffers gpu;
+    auto w=gpu.copy(packed);
+    auto out=gpu.copy(actual);
+    ds::expand_mx(w,out,n,K,nullptr);
+    check(hipMemcpy(actual.data(),out,actual.size()*sizeof(U),hipMemcpyDeviceToHost));
+    if(reference!=actual)throw std::runtime_error("MXFP4 GPU unpack vs checkpoint");
+    if constexpr(K==5120){
+        auto y=gpu.copy(std::vector<U>(64*n));
+        auto in=gpu.copy(inputs);
+        ds::projected_gate(w,in,out,y,64,nullptr);
+        check(hipMemcpy(actual.data(),out,actual.size()*sizeof(U),hipMemcpyDeviceToHost));
+        for(int row=0;row<n;row++)for(int k=0;k<K;k++){
+            int block=(row/16)*(2*K)+(k/128)*256+((k/8)%16)*16+row%16;
+            if(actual[8*block+k%8]!=reference[row*K+k])
+                throw std::runtime_error("MXFP4 prefill panel vs checkpoint");
+        }
+    }
+}
 // Compare grouped dispatch with the original independent expert kernels.
 // Sparse locations catch writes into rows outside the submitted batch.
 void repeated_experts(std::mt19937& rng){
@@ -85,6 +138,35 @@ void repeated_experts(std::mt19937& rng){
         check(hipMemcpy(state,initial.data(),bytes,hipMemcpyHostToDevice));
         verify::issue(group,table,nullptr);
         check(hipMemcpy(ref.data(),state,bytes,hipMemcpyDeviceToHost));
+        // Compare the staged suffix against the original full product.
+        // The same expert can be staged once for several different inputs.
+        if(n==4 && !sparse){
+            for(int jobs:{2,3})for(int first:{0,jobs==2?1536:1024})for(bool shared:{false,true}){
+                verify::Partial p{};
+                p.first=first;
+                p.rows=jobs;
+                std::vector<U> acts(jobs*1152);
+                auto expected=initial;
+                auto span=size_t(5120-first)*M::down;
+                for(int t=0;t<jobs;t++){
+                    int k=shared?(6-t)%6:t,e=(t+k)%6;
+                    p.location[t]=6*t+k;
+                    p.slot[t]=shared?0:t;
+                    std::memcpy(acts.data()+t*1152,ref[t].all[k],1152*sizeof(U));
+                    std::memcpy(expected[t].all[k]+first,ref[t].gpu[k]+first,(5120-first)*sizeof(U));
+                    if(!shared || !t){
+                        const auto* w=bank+e*M::unit+2*M::matrix+first*M::down;
+                        check(hipMemcpy(staged+p.slot[t]*span,w,span,hipMemcpyDeviceToDevice));
+                    }
+                }
+                auto input=gpu.copy(acts);
+                check(hipMemcpy(state,initial.data(),bytes,hipMemcpyHostToDevice));
+                verify::finish_partial(state,p,staged,input,nullptr);
+                check(hipMemcpy(test.data(),state,bytes,hipMemcpyDeviceToHost));
+                if(std::memcmp(expected.data(),test.data(),bytes))
+                    throw std::runtime_error("staged partial down mismatch");
+            }
+        }
         for(int limit:{2,3}){
             check(hipMemcpy(state,initial.data(),bytes,hipMemcpyHostToDevice));
             verify::repeated(group,table,limit,nullptr);
@@ -272,6 +354,9 @@ int main()try{
     for(int k:{1280,4096})run(k,ds::mx8,rng);
     grouped(rng);
     repeated_experts(rng);
+    check_expert_layout<5120>(rng);
+    check_expert_layout<1152>(rng);
+    puts("PASS MXFP4 packing, host products and both GPU expansion layouts");
     puts("PASS native MXFP8 prefill, grouped outputs, BF16 head and 1–6 row decode");
     return 0;
 }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
