@@ -6,6 +6,7 @@
 #include "prompt_pipe.hpp"
 #include "workspace.hpp"
 #include "prompt_reads.hpp"
+#include "prompt_checks.hpp"
 #include "prefix_cache.hpp"
 #include "vision.hpp"
 
@@ -232,8 +233,10 @@ struct PromptRunner {
             });
             run.both([&](int r){part[r]->begin(base,n,embeddings.data());});tick(0);
             int assignments=0,active=0;
+            PromptChecks probes;
             for(int l=0;l<layers;l++){
-                source.check();
+                if constexpr(requires{source.check(probes,l);})source.check(probes,l);
+                else source.check();
                 // At layer 15 both Engram reads needed by this chunk
                 // have finished. Avoid all extra threads on a cache hit.
                 if constexpr(requires{source.data.guard.check();}){
@@ -309,6 +312,7 @@ struct PromptRunner {
 struct ResidentPrompt{
     Dynamic& data;
     void check(){data.guard.check();data.guard.throttle();}
+    void check(PromptChecks& probes,int layer){probes.layer(data.guard,layer);}
     void before(int l,const Groups& groups){
         if(!data.active)return;
         u16 counts[experts];
