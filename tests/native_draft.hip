@@ -100,6 +100,40 @@ struct Trial{
         check(hipEventDestroy(begin));check(hipEventDestroy(end));
     }
 };
+// Trial keys must leave every discarded slot, old history and query row untouched.
+// Exercise both sides of the 128-row wrap and the end of the 256K range.
+static void check_key_commit(){
+    constexpr int layers=3,span=128,cols=512,entry=span*cols;
+    constexpr int stride=(span+5)*cols;
+    std::mt19937 rnd(19211);
+    std::vector<U> live(layers*stride),scratch(layers*entry),gold,got(live.size());
+    for(auto& v:live)v=U(rnd());
+    for(auto& v:scratch)v=U(rnd());
+    Device d{};
+    U *keys=nullptr,*next=nullptr;
+    check(hipMalloc(&keys,live.size()*sizeof(U)));
+    check(hipMalloc(&next,scratch.size()*sizeof(U)));
+    check(hipMemcpy(next,scratch.data(),scratch.size()*sizeof(U),hipMemcpyHostToDevice));
+    for(int l=0;l<layers;l++)d.l[l].cache=keys+l*stride;
+    size_t tested=0;
+    for(int n=1;n<=6;n++){
+        for(int start:{0,1,125,126,127,128,257,262144-n}){
+            gold=live;
+            check(hipMemcpy(keys,live.data(),live.size()*sizeof(U),hipMemcpyHostToDevice));
+            for(int l=0;l<layers;l++)for(int j=0;j<n;j++){
+                int row=(start+j)%span;
+                std::copy_n(scratch.data()+l*entry+cols*row,cols,gold.data()+l*stride+cols*row);
+            }
+            publish_next(d,next,start,n,nullptr);
+            check(hipGetLastError());
+            check(hipMemcpy(got.data(),keys,live.size()*sizeof(U),hipMemcpyDeviceToHost));
+            if(got!=gold)throw std::runtime_error("incorrect committed draft keys");
+            tested+=got.size();
+        }
+    }
+    check(hipFree(keys));check(hipFree(next));
+    printf("Checked %zu BF16 components across draft ring commits\n",tested);
+}
 int main(int argc,char** argv)try{
     if(argc!=3)return 2;
     int rank=std::stoi(argv[2]);
@@ -109,6 +143,7 @@ int main(int argc,char** argv)try{
     try{(void)flash::spark::pack_projection(malformed,32);}
     catch(const std::runtime_error&){rejected=true;}
     if(!rejected)throw std::runtime_error("inexact coefficient accepted");
+    check_key_commit();
     flash::Model model(argv[1],flash::Model::Role::DSpark);
     flash::spark::Layout d(model);
     Trial t;

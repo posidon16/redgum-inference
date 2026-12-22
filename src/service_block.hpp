@@ -106,8 +106,8 @@ public:
         StepWatch::Token token_watch(run.watch,pos);
         run.watch.main.set("draft_seed");
         int start=std::max(q.seeded,pos-spark::window);
-        require(pos>start,"stale draft state");
-        head->seed(start,pos-start);
+        require(pos>0 && pos>=start,"stale draft state");
+        if(pos>start)head->seed(start,pos-start);
         bool read_peaks=guide && guide->applicable() && head->walk_mode==spark_gpu::peak_walk;
         int peak_count=read_peaks?(sampled_policy.price?cap:1):0;
         auto path=head->propose(token,peak_count,[&]()->spark::Shortlist*{
@@ -222,6 +222,10 @@ public:
         if(markers)count=TurnMarkers::shape(std::span<int>(ids+1,count));
         Placement view{source,int(run.tokens.size())};
         block.propose(std::span<const int>(ids,count+1),view,true,{},sampled);
+#ifdef FLASH_SPARK
+        const bool stage=head && guide.applicable() && head->can_stage();
+        if(stage)head->stage_keys(view.start,count+1);
+#endif
         if(markers){
             int extra=TurnMarkers::extra(std::span<const int>(ids+1,count),
                                          std::span<const int>(block.top,count));
@@ -235,6 +239,12 @@ public:
             auto result=SampledDraft::verify(std::span<const int>(ids+1,count),[&](int k){
                 return draw(block.logits(0,k),block.logits(1,k),block.top[k]);
             });
+#ifdef FLASH_SPARK
+            if(stage){
+                head->commit_keys(view.start,result.accepted+1);
+                q.seeded=view.start+result.accepted+1;
+            }
+#endif
             block.keep(result.accepted+1);
 #ifdef FLASH_SPARK
             if(head){

@@ -16,6 +16,7 @@ class Engine {
     float* peaks=nullptr;
     int* indices=nullptr;
     uint64_t generation=0;
+    u16* staged[2]{};
     static constexpr size_t per_expert=3*matrix_bytes;
     // Each rank receives a contiguous group of q/o heads, half the
     // shared channels, and the corresponding half of every routed expert.
@@ -59,6 +60,8 @@ class Engine {
         d.context=c.allocate<u16>(6*hidden);
         if(spark_gpu::packed_projection())d.partial=c.allocate<u16>(6*hidden/2);
         d.keys=c.allocate<u16>(6*512);
+        if(spark_gpu::packed_projection() && !enabled_option("REDGUM_NO_DRAFT_OVERLAP"))
+            staged[r]=c.allocate<u16>(stages*window*512);
         d.query=c.allocate<u16>(width*16384);
         d.table=device_lut(c.hot.get());
         d.norm=f("dspark.enc.output_norm.weight",hidden);
@@ -143,6 +146,34 @@ public:
             });
         }
         if(mirror)mirror->seal();
+    }
+    // The verifier has finished both ranks and keeps its trial means
+    // contiguous. Overlap projection with CPU sampling. A discarded row
+    // must never overwrite an earlier key, including after a ring wrap.
+    bool can_stage()const{return staged[0] && staged[1];}
+    void stage_keys(int pos,int n){
+        require(can_stage() && pos>=0 && n>0 && n<=6 &&
+                pos+n==int(run.tokens.size()),"draft key bounds");
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            spark_gpu::project_seed(gpu[r],c.trial_taps,0,n,c.stream);
+            c.announce(0);
+        },false);
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            c.await_peer(*run.c[1-r],0);
+            auto trial=gpu[r];
+            for(int j=0;j<stages;j++)trial.l[j].cache=staged[r]+j*window*512;
+            spark_gpu::finish_seed(trial,gpu[0].partial,gpu[1].partial,pos,n,c.stream);
+        },false);
+    }
+    // Use the sequence's current rings. BlockTrial::keep synchronizes
+    // both streams before any scratch or sequence binding can be reused.
+    void commit_keys(int pos,int keep){
+        run.both([&](int r){
+            auto& c=*run.c[r];c.select();
+            spark_gpu::publish_next(gpu[r],staged[r],pos,keep,c.stream);
+        },false);
     }
     void seed(int pos,int n){
         require(pos>=0 && n>0 && n<=128 && pos+n<=int(run.tokens.size()) &&

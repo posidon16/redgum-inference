@@ -75,6 +75,18 @@ void finish_seed(Device d,const U* left,const U* right,int start,int n,Stream s)
         rotate_keys<<<n,512,0,s>>>(d.keys,l.cache,start,512,false);
     }
 }
+// Use the same 128-row addressing as rotate_keys. One block publishes
+// a single committed row of one stage, even when a group wraps.
+__global__ void commit_seed(Device d,const U* trial,int start){
+    int layer=blockIdx.y;
+    int offset=((start+blockIdx.x)&127)*512+threadIdx.x*2;
+    auto src=trial+layer*128*512+offset;
+    auto dst=d.l[layer].cache+offset;
+    dst[0]=src[0];dst[1]=src[1];
+}
+void publish_next(Device d,const U* trial,int pos,int n,Stream s){
+    commit_seed<<<dim3(n,3),256,0,s>>>(d,trial,pos);
+}
 __global__ void mix_rows(State* a,ds::Link link){
     ds::link_waves(a+blockIdx.y,link);
 }
