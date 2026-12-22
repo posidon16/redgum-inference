@@ -69,12 +69,15 @@ struct Workspace {
         take(p.query,n*16384);
         take(p.keep,n*flash256::mask_words);
         take(p.x,n*6144);
-        take(p.partial,n*hidden);
-        take(p.peer,n*hidden);
+        if(draft)reuse_prompt_query(p,n);
+        else{
+            take(p.partial,n*hidden);
+            take(p.peer,n*hidden);
+        }
         take(p.temp,n*4096);
         take(p.low,n*1280);
         take(p.selected,n*512);
-        take(p.score,n*experts);
+        if(!draft)take(p.score,n*experts);
         take(p.window,(n+128)*512);
         take(p.route,n);
         take(p.items,n*chosen);
@@ -96,6 +99,18 @@ struct Workspace {
         c.select();
         for(size_t i=0;i<extra;i+=stride*8)c.get(backup.base+i,tail+i,std::min(extra-i,stride*8));
         c.sync();saved=true;written=std::max(written,extra);
+    }
+    // The GPU still holds prompt data. Only populate the immutable
+    // host cache here, within the memory budget reserved before save().
+    size_t draft_prefix()const{
+        return draft && saved?std::min(room,std::max(extra,deferred)):0;
+    }
+    void prefetch_draft(const Guard& guard){
+        fill_draft_prefix(retained,written,draft_prefix(),4*chunk,[&](size_t off,size_t len){
+            guard.check();
+            guard.throttle();
+            mirror->read(c.card,off,backup.base+off,len);
+        });
     }
     void restore(){
         if(deferred){

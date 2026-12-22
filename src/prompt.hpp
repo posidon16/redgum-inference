@@ -195,6 +195,7 @@ struct PromptRunner {
             }
         };
         std::future<void> lookahead;
+        std::future<void> draft_reads[2];
         if(part[0]->arena){
             if constexpr(requires{source.data.transfers->commit();})source.data.transfers->commit();
             for(auto& d:part)d->arena->layout(d->p,std::min<int>(ids.size()-start,capacity));
@@ -233,6 +234,18 @@ struct PromptRunner {
             int assignments=0,active=0;
             for(int l=0;l<layers;l++){
                 source.check();
+                // At layer 15 both Engram reads needed by this chunk
+                // have finished. Avoid all extra threads on a cache hit.
+                if constexpr(requires{source.data.guard.check();}){
+                    if(l==15 && base==start){
+                        for(int r=0;r<2;r++){
+                            auto* w=part[r]->arena.get();
+                            if(w && w->draft_prefix()>w->retained)
+                                draft_reads[r]=std::async(std::launch::async,
+                                    [&,w]{w->prefetch_draft(source.data.guard);});
+                        }
+                    }
+                }
                 bool has=l==1||l==14;
                 if(has){
                     if(prefetch){
@@ -276,6 +289,7 @@ struct PromptRunner {
             int end=std::min(ahead_start+capacity,int(continuation.size()));
             ahead_prefix.assign(continuation.begin(),continuation.begin()+end);
         }
+        for(auto& read:draft_reads)if(read.valid())read.get();
         if(more && part[0]->arena && part[0]->arena->draft && part[0]->arena->extra){
             for(auto& d:part)d->arena->defer();
         }else if(part[0]->arena && part[0]->arena->extra){
