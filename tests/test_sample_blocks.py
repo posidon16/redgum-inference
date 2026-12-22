@@ -43,7 +43,7 @@ int main(){
         assert(flash::sampled::locate(row.data(),row.data()+half,0,1,(i+.5)/(2*half))==i);
     }
     int accepted=0,deferred=0;
-    for(float t:{1.e-6f,.2f,.7f,1.f,2.f}){
+    for(float t:{1.e-6f,.125f,.2f,.5f,.7f,1.f,2.f,4.f}){
         for(int kind=0;kind<7;kind++){
             for(int j=0;j<2*half;j++){
                 if(kind==0)row[j]=0;
@@ -59,7 +59,27 @@ int main(){
                 check(row,t,draw,accepted,deferred);
         }
     }
-    assert(accepted>90 && deferred>40);
+    assert(accepted>140 && deferred>60);
+    // High dynamic range, an unambiguous draw and a rank boundary
+    // between two dominant scores. Exercise both signs of tiny values.
+    for(float t:{.125f,.7f,1.f,2.f}){
+        for(int i=0;i<2*half;i++)
+            row[i]=i%2?-std::numeric_limits<float>::denorm_min():0.f;
+        row[half-1]=row[half]=48*t;
+        int peak=half-1;
+        auto a=row.data(),b=a+half;
+        double prefix[flash::sampled::blocks];
+        double z=flash::sampled::scan8<false>(a,b,row[peak],t,prefix);
+        assert(flash::sampled::interval(a,b,row[peak],t,.5,prefix,z,4e-5*z)==-1);
+        assert(flash::sampled::locate(a,b,peak,t,.5)==-1);
+        for(double q:{.49999,.50001,.5-1.e-13,.5+1.e-13})check(row,t,q,accepted,deferred);
+        assert(flash::sampled::locate(a,b,peak,t,.25)==half-1);
+        assert(flash::sampled::locate(a,b,peak,t,.75)==half);
+    }
+    auto mode=_mm_getcsr();
+    _MM_SET_ROUNDING_MODE(_MM_ROUND_DOWN);
+    assert(flash::sampled::locate(row.data(),row.data()+half,half-1,1.f,.25)==-1);
+    _mm_setcsr(mode);
 }
 """
         with tempfile.TemporaryDirectory() as work:
