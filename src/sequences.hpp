@@ -108,7 +108,7 @@ public:
     }
     // Build a ragged batch. Give every stream an anchor before assigning
     // the remaining verifier budget. Each draft sees only its own history.
-    template<class Sample> void step(Dynamic& source,std::span<const int> slots,int budget,Sample sample){
+    template<class Sample> void step(Dynamic& source,std::span<const int> slots,int budget,Sample sample,bool paired){
         bool full_scores=false;
         int ids[6]{},used=0;
         ServiceBlock::Segment pack[4];
@@ -130,27 +130,27 @@ public:
             int n=1;
             ids[used]=j.last;
             if(j.temp)full_scores=true;
-            else if(extra){
-                int cap=std::min(extra,DraftPolicy::budget(run.tokens.size(),j.limit-j.emitted,verifier.short_tail));
-                if(cap)n+=verifier.draft(q,run,source,j.last,ids+used,cap);
+            if(paired || (!j.temp && extra)){
+                int cap=std::min(paired?2:extra,DraftPolicy::budget(run.tokens.size(),j.limit-j.emitted,verifier.short_tail));
+                if(cap){
+                    require(used+cap<6,"draft row budget");
+                    using Mode=ServiceBlock::DraftMode;
+                    auto mode=paired?(j.temp?Mode::paired_sampled:Mode::paired_greedy):Mode::ordinary;
+                    n+=verifier.draft(q,run,source,j.last,ids+used,cap,nullptr,mode);
+                }
             }
             run.tokens.insert(run.tokens.end(),ids+used,ids+used+n);
             pack[i]=verifier.capture(used,n);
             used+=n;
         }
         verifier.verify_pack(run,source,std::span(pack,slots.size()),std::span(ids,used),
-                             std::span(requests,slots.size()),full_scores);
+                             std::span(requests,slots.size()),full_scores,paired,
+                             [&](int i,int row,int best){
+                                 auto& j=jobs[slots[i]];
+                                 return sample(verifier.row_logits(0,row),verifier.row_logits(1,row),
+                                               best,j.temp,j.top_p,j.rng);
+                             });
         for(size_t i=0;i<slots.size();i++){
-            auto& j=jobs[slots[i]];
-            // A sampled row commits exactly one known input token. Draw
-            // once from its own full target logits before the block is reused.
-            if(j.temp){
-                auto& q=j.proposals;
-                int row=pack[i].offset;
-                require(q.tail==1 && !q.head && pack[i].n==1,"sampled draft");
-                q.ready[0]=sample(verifier.row_logits(0,row),verifier.row_logits(1,row),
-                                  q.ready[0],j.temp,j.top_p,j.rng);
-            }
             bind(slots[i],false);
             run.tokens.resize(pack[i].pos+pack[i].keep);
         }

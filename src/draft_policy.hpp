@@ -32,6 +32,19 @@ struct DraftPolicy{
         if(pos<=0 || pos>flash256::capacity-5 || remaining<(tail?2:6))return 0;
         return remaining<6?remaining-1:5;
     }
+    // Two active clients share six rows. Each gets one anchor and at
+    // most two guesses. Based on wanga10000's confidence thresholds.
+    static int paired(const float* gap,float threshold,int cap,bool sampled){
+        if(cap<0 || cap>2)throw std::invalid_argument("paired draft limit");
+        auto margin=[&](int i){
+            if(!std::isfinite(gap[i]) || gap[i]<0)throw std::runtime_error("invalid draft margin");
+            return gap[i];
+        };
+        if(!cap || margin(0)<(sampled?2.2f:1.5f))return 0;
+        // A stopped draft walk has no second score.
+        if(cap==1 || gap[0]<threshold)return 1;
+        return margin(1)>=(sampled?3.8f:2.5f)?2:1;
+    }
     int choose(const float* margins,float threshold,int limit=5)const{
         if(limit<0 || limit>5)throw std::invalid_argument("draft candidate limit");
         double best=0,probability=1,value=0;

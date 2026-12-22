@@ -7,12 +7,20 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             "staggered verifier configuration");
     struct Slice{int first,size;};
     Slice part[2]={{0,n/2},{n/2,n-n/2}};
+    // Keep a client's whole causal history in one slice. The two
+    // rollback slots are indexed by client.
+    const bool paired=pack.size()==2;
+    if(paired){
+        part[0]={0,pack[0].n};
+        part[1]={pack[1].offset,pack[1].n};
+    }
+    const bool mapped=direct_rows || paired;
     Assist waiting(buffers);
     Plan plans[Max];
     auto drain=[&](int r,Slice prev){
         auto& host=*run.cpu[r];auto& a=side[r];
         host.drain();
-        if(direct_rows)return;
+        if(mapped)return;
         int j=0;
         for(int t=prev.first;t<prev.first+prev.size;t++)
             for(int i=0;i<plans[t].count;i++)
@@ -51,6 +59,7 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             if(split)fetch_grams(r,base,width);
             verify::first(state,width,d.layer[l],d.stream,split);
             if(pack.empty())verify::cache_sequence(state,a.index+base,a.undo,start+base,width,d.layer[l],d.stream,base);
+            else if(paired)packed_attention(r,l,pack.subspan(pass%2,1),pass%2);
             else packed_attention(r,l,pack.subspan(base,width),base);
             verify::parallel_outputs(state,width,d.layer[l],d.stream);
             d.announce(0);
@@ -108,10 +117,10 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             auto& host=*run.cpu[r];auto& a=side[r];
             const u8* w[Max*chosen];const u16* x[Max*chosen];u16* out[Max*chosen];int rows=0;
             for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].count;i++){
-                if(direct_rows)out[rows]=a.result+(t*chosen+i)*hidden;
+                if(mapped)out[rows]=a.result+(t*chosen+i)*hidden;
                 w[rows]=plans[t].ptr[r][i];x[rows++]=side[0].post[t].x;
             }
-            if(rows)host.submit_rows(rows,w,x,direct_rows?out:nullptr);
+            if(rows)host.submit_rows(rows,w,x,mapped?out:nullptr);
             else host.disarm();
             extra.begin(r);
             verify::Group g{};g.state=a.state;

@@ -238,7 +238,8 @@ public:
     }
     template<class Source,class OnScores=std::nullptr_t>
     void propose(std::span<const int> tokens,Source& source,bool draft_schedule=false,
-                 std::span<const Segment> pack={},bool sampled_draft=false,OnScores on_scores=nullptr){
+                 std::span<const Segment> pack={},bool sampled_draft=false,OnScores on_scores=nullptr,
+                 bool paired=false){
         ++score_epoch;
         // Sampling and known input appends can consume complete logits.
         // When the host treats denormals as zero, retain its original scan.
@@ -312,6 +313,7 @@ public:
                               estimated && run.cpu[0]->supports_partial() && run.cpu[1]->supports_partial();
         if(n>=split_min && pack.empty())stagger(n,source,{},sampled_draft);
         else if(pipeline && n==4 && pack.size()==4)stagger(n,source,pack);
+        else if(paired && n>=4)stagger(n,source,pack,true);
         else for(int l=0;l<layers;l++){
             using Time=std::chrono::steady_clock;
             auto& predicted=forecast[n][l];
@@ -494,12 +496,12 @@ public:
                     const u16* x[Max*chosen];u16* out[Max*chosen];
                     for(int t=0;t<n;t++)for(int i=0;i<plans[t].count;i++){
                         if(first<hidden)loc[rows]=t*chosen+i;
-                        if(direct_rows)out[rows]=a.result+(t*chosen+i)*hidden;
+                        if(direct_rows || paired)out[rows]=a.result+(t*chosen+i)*hidden;
                         w[rows]=plans[t].ptr[r][i];
                         x[rows++]=side[0].post[t].x;
                     }
                     if(rows){
-                        host.submit_rows(rows,w,x,direct_rows?out:nullptr,first);
+                        host.submit_rows(rows,w,x,(direct_rows || paired)?out:nullptr,first);
                         if(first<hidden)tail=extra.start_partial(r,first,rows,w,loc);
                     }
                     else host.disarm();
@@ -550,7 +552,7 @@ public:
                     }
                     host.drain();
                     int row=0;
-                    if(!direct_rows)for(int t=0;t<n;t++)for(int i=0;i<plans[t].count;i++)
+                    if(!direct_rows && !paired)for(int t=0;t<n;t++)for(int i=0;i<plans[t].count;i++)
                         std::copy_n(host.y(row++),first,a.result+(t*chosen+i)*hidden);
                 }
                 while(at<n){

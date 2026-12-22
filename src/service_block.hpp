@@ -99,8 +99,9 @@ public:
     bool trace=false,early_moves=false,short_tail=false;
     float threshold=0;
     DraftPolicy policy,sampled_policy;
+    enum class DraftMode { ordinary, paired_greedy, paired_sampled };
     int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap,
-              const DraftGuide* guide=nullptr){
+              const DraftGuide* guide=nullptr,DraftMode mode=DraftMode::ordinary){
         auto begin=std::chrono::steady_clock::now();
         int pos=run.tokens.size();
         StepWatch::Token token_watch(run.watch,pos);
@@ -127,7 +128,8 @@ public:
             }else q.late++;
         }
         static_assert(spark::width==5);
-        int count=policy.choose(head->margins,threshold,cap);
+        int count=mode==DraftMode::ordinary?policy.choose(head->margins,threshold,cap):
+                  DraftPolicy::paired(head->margins,threshold,cap,mode==DraftMode::paired_sampled);
         if(read_peaks && sampled_policy.price)
             count=guide->width(sampled_policy,count,head->margins,threshold,
                                std::span<const int>(ids+1,cap),head->peak_rows(cap),
@@ -151,11 +153,28 @@ public:
     using Segment=BlockTrial<6>::Segment;
     Segment capture(int offset,int n){return block.capture(offset,n);}
     const float* row_logits(int rank,int row){return block.logits(rank,row);}
+    template<class Draw>
     void verify_pack(Runner& run,Dynamic& source,std::span<Segment> pack,
-                     std::span<const int> ids,std::span<Request*> pending,bool full_scores){
+                     std::span<const int> ids,std::span<Request*> pending,bool full_scores,
+                     bool paired,Draw draw){
         Placement view{source,0};
         block.trace_cost=profile;
-        block.propose(ids,view,!full_scores,pack);
+        require(!paired || pack.size()==2,"invalid pair");
+        block.propose(ids,view,!full_scores || paired,pack,paired && full_scores,nullptr,paired);
+        if(full_scores){
+            // Consume one target draw per sampled token. In a pair, each
+            // rank handles one job's rows and generator. Stop before the
+            // unused suffix on a mismatch or EOS.
+            auto decide=[&](int i){
+                const auto& p=pack[i];
+                SampledDraft::verify(ids.subspan(p.offset+1,p.n-1),[&](int k){
+                    int row=p.offset+k;
+                    return block.top[row]=draw(i,row,block.top[row]);
+                });
+            };
+            if(paired)run.both(decide,false);
+            else for(size_t i=0;i<pack.size();i++)decide(i);
+        }
         unsigned committed=block.accept(pack);
         view.publish(run,ids.size(),committed);
         for(size_t i=0;i<pack.size();i++){

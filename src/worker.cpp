@@ -613,6 +613,9 @@ int main(int argc,char** argv)try{
     auto single_prefix=std::move(prefix);
     const bool sampled_spec=verifier && verifier->head &&
         (!std::getenv("REDGUM_SAMPLED_SPEC") || enabled_option("REDGUM_SAMPLED_SPEC"));
+    auto rows=std::getenv("REDGUM_BATCH_ROWS");
+    const bool paired_drafts=streams && (!rows || std::string_view(rows)=="0") &&
+        (!std::getenv("REDGUM_PAIRED_DRAFT") || enabled_option("REDGUM_PAIRED_DRAFT"));
     while(std::getline(std::cin,line)){
         if(line=="quality" && std::getenv("DS_EXTRA_CHECKS") && !after_suite){
             source.transfers->commit();
@@ -649,14 +652,25 @@ int main(int argc,char** argv)try{
                 // A longer popularity window reduces placement churn.
                 stagger=1;first=6;second=9;packed.decay=.995f;
             }
+            bool paired=paired_drafts && count==2 && budget==2;
             if(in>>stagger){
+                paired=false;
                 require(bool(in>>first>>second>>limit>>packed.decay>>packed.min_gain) &&
                         (stagger==0 || stagger==1) && packed.decay>=.9f && packed.decay<1.f &&
                         packed.min_gain>=0 && packed.min_gain<=100,"group placement policy");
             }
+            if(paired && !sampled_spec){
+                for(int i=0;i<count;i++){
+                    require(ids[i]>=0 && ids[i]<4,"invalid paired slot");
+                    if(streams->jobs[ids[i]].temp)paired=false;
+                }
+            }
+            if(paired){
+                budget=6;first=5;second=8;packed.decay=.995f;
+            }
             verifier->tune_batch(stagger,first,second,limit);
             source.heat.configure(packed);
-            streams->step(source,std::span(ids,count),budget,sample_logits);
+            streams->step(source,std::span(ids,count),budget,sample_logits,paired);
             source.heat.configure(normal);
             for(int i=0;i<count;i++){
                 int id=ids[i];
