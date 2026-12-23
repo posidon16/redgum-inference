@@ -3,6 +3,8 @@
 #include "suffix.hpp"
 #include "prefix_cache.hpp"
 #include "block_trial.hpp"
+#include "sampled_draft.hpp"
+#include "draft_guide.hpp"
 #ifdef FLASH_SPARK
 #include "spark.hpp"
 #include "draft_policy.hpp"
@@ -28,6 +30,9 @@ class ServiceBlock {
             routes[t][l]=route;
             hits[t][l]=p.local;
             return p;
+        }
+        void plan_reads(ExpertReads& reads,const AssistStore& cache,int layer,int rows,const float* scores)const{
+            reads.select(source,cache,layer,rows,scores);
         }
         void publish(Runner& run,int keep,unsigned mask=~0u){
             for(int t=0;t<keep;t++)if(mask&(1u<<t))for(int l=0;l<layers;l++){
@@ -79,6 +84,10 @@ public:
     }
     struct Request {
         int ready[6]{},head=0,tail=0;
+        SampledDraft sampling;
+#ifdef FLASH_SPARK
+        spark::Shortlist shortlist;
+#endif
         int calls=0,offered=0,accepted=0,skipped=0;
         double elapsed=0,drafting=0;
         int seeded=0,early=0,late=0,swapped=0;
@@ -89,16 +98,24 @@ public:
     spark::Engine* head=nullptr;
     bool trace=false,early_moves=false,short_tail=false;
     float threshold=0;
-    DraftPolicy policy;
-    int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap){
+    DraftPolicy policy,sampled_policy;
+    enum class DraftMode { ordinary, paired_greedy, paired_sampled };
+    int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap,
+              const DraftGuide* guide=nullptr,DraftMode mode=DraftMode::ordinary){
         auto begin=std::chrono::steady_clock::now();
         int pos=run.tokens.size();
         StepWatch::Token token_watch(run.watch,pos);
         run.watch.main.set("draft_seed");
         int start=std::max(q.seeded,pos-spark::window);
-        require(pos>start,"stale draft state");
-        head->seed(start,pos-start);
-        auto path=head->propose(token);
+        require(pos>0 && pos>=start,"stale draft state");
+        if(pos>start)head->seed(start,pos-start);
+        bool read_peaks=guide && guide->applicable() && head->walk_mode==spark_gpu::peak_walk;
+        int peak_count=read_peaks?(sampled_policy.price?cap:1):0;
+        auto path=head->propose(token,peak_count,[&]()->spark::Shortlist*{
+            if(read_peaks && (head->grouped&2) && run.c[0]->lmhead.bits==ds::bf16_head &&
+               run.c[1]->lmhead.bits==ds::bf16_head && q.shortlist.prepare(block))return &q.shortlist;
+            return nullptr;
+        });
         std::copy_n(path.begin(),cap,ids+1);
         q.seeded=pos;
         // The draft uses its own expert slots. At this boundary
@@ -111,7 +128,15 @@ public:
             }else q.late++;
         }
         static_assert(spark::width==5);
-        int count=policy.choose(head->margins,threshold,cap);
+        int count=mode==DraftMode::ordinary?policy.choose(head->margins,threshold,cap):
+                  DraftPolicy::paired(head->margins,threshold,cap,mode==DraftMode::paired_sampled);
+        if(read_peaks && sampled_policy.price)
+            count=guide->width(sampled_policy,count,head->margins,threshold,
+                               std::span<const int>(ids+1,cap),head->peak_rows(cap),
+                               spark::Engine::peak_size,spark::vocab);
+        // Longer paths condition later guesses on this first token.
+        // Leave them intact. Packed clients also keep the original path.
+        if(read_peaks && count==1)ids[1]=guide->guess(ids[1],head->peak_rows(),spark::vocab);
         double draft_time=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
         q.drafting+=draft_time;
         if(!count){
@@ -128,11 +153,28 @@ public:
     using Segment=BlockTrial<6>::Segment;
     Segment capture(int offset,int n){return block.capture(offset,n);}
     const float* row_logits(int rank,int row){return block.logits(rank,row);}
+    template<class Draw>
     void verify_pack(Runner& run,Dynamic& source,std::span<Segment> pack,
-                     std::span<const int> ids,std::span<Request*> pending,bool full_scores){
+                     std::span<const int> ids,std::span<Request*> pending,bool full_scores,
+                     bool paired,Draw draw){
         Placement view{source,0};
         block.trace_cost=profile;
-        block.propose(ids,view,!full_scores,pack);
+        require(!paired || pack.size()==2,"invalid pair");
+        block.propose(ids,view,!full_scores || paired,pack,paired && full_scores,nullptr,paired);
+        if(full_scores){
+            // Consume one target draw per sampled token. In a pair, each
+            // rank handles one job's rows and generator. Stop before the
+            // unused suffix on a mismatch or EOS.
+            auto decide=[&](int i){
+                const auto& p=pack[i];
+                SampledDraft::verify(ids.subspan(p.offset+1,p.n-1),[&](int k){
+                    int row=p.offset+k;
+                    return block.top[row]=draw(i,row,block.top[row]);
+                });
+            };
+            if(paired)run.both(decide,false);
+            else for(size_t i=0;i<pack.size();i++)decide(i);
+        }
         unsigned committed=block.accept(pack);
         view.publish(run,ids.size(),committed);
         for(size_t i=0;i<pack.size();i++){
@@ -165,13 +207,18 @@ public:
         }
         return best;
     }
-    bool attempt(Request& q,Runner& run,Dynamic& source,int token,int remaining){
+    // DSpark proposes deterministic tokens. Draw once from each target
+    // distribution reached by the accepted prefix. A mismatch is the next
+    // output itself. Never consume RNG on uncommitted suffix rows.
+    template<class Draw>
+    bool attempt(Request& q,Runner& run,Dynamic& source,int token,int remaining,const DraftGuide& guide,Draw draw){
+        bool sampled=guide.temperature>0;
         require(!q.queued() && remaining>0,"unexpected verifier step");
 #ifdef FLASH_SPARK
         int cap=5;
         if(head){
             cap=DraftPolicy::budget(int(run.tokens.size()),remaining,short_tail);
-            if(!cap)return false;
+            if(!cap || (sampled && !q.sampling.ready()))return false;
         }else
 #endif
         if(remaining<3)return false;
@@ -181,7 +228,7 @@ public:
 #ifdef FLASH_SPARK
         double draft_time=q.drafting;
         if(head){
-            count=draft(q,run,source,token,ids,cap);
+            count=draft(q,run,source,token,ids,cap,&guide);
             draft_time=q.drafting-draft_time;
         }else
 #endif
@@ -190,10 +237,17 @@ public:
 #ifdef FLASH_SPARK
         block.trace_cost=head && trace;
 #endif
-        const bool markers=chat_cache && chat_cache->may_preview();
+        const bool markers=!sampled && chat_cache && chat_cache->may_preview();
         if(markers)count=TurnMarkers::shape(std::span<int>(ids+1,count));
         Placement view{source,int(run.tokens.size())};
-        block.propose(std::span<const int>(ids,count+1),view,true);
+#ifdef FLASH_SPARK
+        const bool stage=head && guide.applicable() && head->can_stage();
+#endif
+        block.propose(std::span<const int>(ids,count+1),view,true,{},sampled,[&]{
+#ifdef FLASH_SPARK
+            if(stage)head->stage_keys(view.start,count+1);
+#endif
+        });
         if(markers){
             int extra=TurnMarkers::extra(std::span<const int>(ids+1,count),
                                          std::span<const int>(block.top,count));
@@ -202,7 +256,26 @@ public:
                 chat_cache->preview(view.start,extra);
             }
         }
-        auto d=block.greedy();
+        auto d=[&]{
+            if(!sampled)return block.greedy();
+            auto result=SampledDraft::verify(std::span<const int>(ids+1,count),[&](int k){
+                return draw(block.logits(0,k),block.logits(1,k),block.top[k]);
+            });
+#ifdef FLASH_SPARK
+            if(stage){
+                head->commit_keys(view.start,result.accepted+1);
+                q.seeded=view.start+result.accepted+1;
+            }
+#endif
+            block.keep(result.accepted+1);
+#ifdef FLASH_SPARK
+            if(head){
+                q.sampling.observe(policy.cost[count],policy.cost[0],result.accepted);
+                if(guide.applicable())q.shortlist.record(block.score_epoch,result.accepted+1);
+            }
+#endif
+            return decltype(block.greedy()){result.accepted,result.next};
+        }();
         view.publish(run,1+d.accepted);
         q.head=0;q.tail=d.accepted+1;
         std::copy_n(ids+1,d.accepted,q.ready);

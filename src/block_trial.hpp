@@ -2,7 +2,9 @@
 #include "runner.hpp"
 #include "verify_device.hpp"
 #include <span>
+#include <type_traits>
 #include "assist.hpp"
+#include "expert_reads.hpp"
 
 namespace flash {
 // Grouped greedy verification. Run all positions through a layer
@@ -22,6 +24,8 @@ template<int Max> class BlockTrial {
         float* scores;
         verify::Peak *peaks,*published_peaks;
     } side[2]{};
+    ds::State* estimated=nullptr;
+    float *read_scores=nullptr,*score_device=nullptr;
     template<class T> static T* map(T* p){
         void* q=nullptr;HIP_OK(hipHostGetDevicePointer(&q,p,0));
         return static_cast<T*>(q);
@@ -118,6 +122,12 @@ public:
     std::unique_ptr<Assist::Lane> buffers[2];
     void stage_weights(){
         for(int r=0;r<2;r++)buffers[r]=std::make_unique<Assist::Lane>(*run.c[r]);
+        if(!std::getenv("REDGUM_NO_EXPERT_READAHEAD")){
+            Card& d=*run.c[1];d.select();
+            estimated=d.allocate<ds::State>(ExpertReads::max_rows);
+            read_scores=d.pinned<float>(experts*ExpertReads::max_rows);
+            score_device=map(read_scores);
+        }
     }
     // Only the coordinator updates these estimates, between rank tasks.
     // A prediction changes when CPU workers wake, never which rows run.
@@ -187,6 +197,7 @@ public:
             a.published_peaks=map(a.peaks);
         }
     }
+    uint64_t score_epoch=0;
     const float* logits(int r,int t){return side[r].scores+64640*t;}
     static_assert(Max>=1 && Max<=verify::width);
     int start=0,pending=0,top[Max]{};
@@ -225,11 +236,16 @@ public:
         propose(tokens,source);
         return keep(pending);
     }
-    template<class Source>void propose(std::span<const int> tokens,Source& source,bool greedy_only=false,
-                                        std::span<const Segment> pack={}){
+    template<class Source,class OnScores=std::nullptr_t>
+    void propose(std::span<const int> tokens,Source& source,bool draft_schedule=false,
+                 std::span<const Segment> pack={},bool sampled_draft=false,OnScores on_scores=nullptr,
+                 bool paired=false){
+        ++score_epoch;
         // Sampling and known input appends can consume complete logits.
         // When the host treats denormals as zero, retain its original scan.
-        bool compact=greedy_only && !(_mm_getcsr()&_MM_DENORMALS_ZERO_MASK);
+        // Sampled drafts use the same scheduling optimisations as greedy
+        // verification, but the host needs each row's complete scores.
+        bool compact=draft_schedule && !sampled_draft && !(_mm_getcsr()&_MM_DENORMALS_ZERO_MASK);
         if(trace_cost){cost={};cost.last=std::chrono::steady_clock::now();}
         int n=tokens.size();
         start=pack.empty()?int(run.tokens.size()):0;
@@ -290,10 +306,14 @@ public:
         // The projection uses only token embeddings and fixed weights.
         // Its result stays in kvtable until the gated layer consumes it.
         int prepared=-1;
-        const bool overlap=version==13 && greedy_only && run.reader && n>=2 && n<=4;
+        const bool overlap=version==13 && draft_schedule && run.reader && n>=2 && n<=4;
         gram_blocks+=overlap;
-        if(n>=split_min && pack.empty())stagger(n,source);
+        ExpertReads reads;
+        const bool anticipate=sampled_draft && overlap && pack.empty() && balance && assist_store &&
+                              estimated && run.cpu[0]->supports_partial() && run.cpu[1]->supports_partial();
+        if(n>=split_min && pack.empty())stagger(n,source,{},sampled_draft);
         else if(pipeline && n==4 && pack.size()==4)stagger(n,source,pack);
+        else if(paired && n>=4)stagger(n,source,pack,true);
         else for(int l=0;l<layers;l++){
             using Time=std::chrono::steady_clock;
             auto& predicted=forecast[n][l];
@@ -336,7 +356,7 @@ public:
                         verify::cache_sequence(a.state+p.offset,a.index+p.offset,a.undo+i,p.pos,p.n,layer,d.stream);
                     }
                 }else if(version>=8 && inputs && (d.mode&256))
-                    verify::cache_sequence(a.state,a.index,a.undo,start,n,d.layer[l],d.stream);
+                    verify::cache_sequence(a.state,a.index,a.undo,start,n,d.layer[l],d.stream,0,sampled_draft);
                 else for(int t=0;t<n;t++){
                     auto s=a.state+t;
                     auto layer=d.layer[l];layer.idx=a.index+t;
@@ -355,6 +375,7 @@ public:
             },false);
             run.both([&](int r){
                 Card& d=*run.c[r];Side& a=side[r];
+                if(reads.count)run.cpu[r]->read_ahead(reads.count,reads.weights[r]);
                 run.watch.ranks[r].set("attention_wait");
                 d.await_peer(*run.c[1-r],0);
                 run.watch.ranks[r].set("route");
@@ -365,10 +386,11 @@ public:
                 if(inputs)verify::shared(a.state,n,d.layer[l],device_lut(d.hot.get()),d.stream);
                 else for(int t=0;t<n;t++)
                     ds::shared_expert(a.state+t,d.layer[l],device_lut(d.hot.get()),d.stream,d.route_opt);
-                // During greedy verification wake the workers when local
+                // During draft verification wake the workers when local
                 // attention finishes. The existing route completion check
                 // protects the host buffer on every path.
-                if(balance && greedy_only){
+                if(balance && draft_schedule){
+                    if(anticipate)std::this_thread::sleep_for(std::chrono::microseconds(85));
                     HIP_OK(hipEventSynchronize(d.announced[0]));
                 }else if(balance && predicted>65){
                     auto when=begin_layer+std::chrono::microseconds(int(predicted)-65);
@@ -392,17 +414,17 @@ public:
                 plans[t]=source.at(start+t,run,l,route);
                 require(plans[t].local+plans[t].count==chosen,"missing assignment");
             }
-            Assist extra(buffers);
+            Assist extra(buffers,sampled_draft);
             if(balance){
                 extra.redirect(assist_store,l,plans,side[0].post,n);
                 // Only lower the threshold on the ordinary draft check.
                 // After the first move, require six remaining assignments
                 // to send another half over the same upload stream.
                 if(!pack.empty())extra.select(plans,n,assist_min,assist_max,1,heat,second_min);
-                else extra.select(plans,n,greedy_only?4:5,2,1,heat,greedy_only?6:0);
+                else extra.select(plans,n,draft_schedule?4:5,2,1,heat,draft_schedule?6:0);
             }
             int first=hidden;
-            if(partial && greedy_only && balance && version==13 && !extra.jobs && assist_store &&
+            if(partial && draft_schedule && balance && version==13 && !extra.jobs && assist_store &&
                run.cpu[0]->supports_partial() && run.cpu[1]->supports_partial()){
                 int jobs=0;
                 for(int t=0;t<n;t++)jobs+=plans[t].count;
@@ -431,6 +453,17 @@ public:
                 }
                 cost.nonempty+=unique>0;
                 cost.distinct+=unique;
+            }
+            // The rank pair has copied the pointers for this layer.
+            // Only predict the next one if CPU work can cover the cost.
+            reads.count=0;
+            bool estimate=false;
+            if constexpr(requires{source.plan_reads(reads,*assist_store,l,n,read_scores);}){
+                if(anticipate && l>=4 && l+1<layers && run.c[1]->layer[l+1].router_mode==3){
+                    int jobs=0;
+                    for(int t=0;t<n;t++)jobs+=plans[t].count;
+                    estimate=jobs>=2;
+                }
             }
             // Use a transfer or a long CPU job to hide the projection.
             // Layer 1 owns the scratch until it is consumed. Only consider
@@ -463,18 +496,22 @@ public:
                     const u16* x[Max*chosen];u16* out[Max*chosen];
                     for(int t=0;t<n;t++)for(int i=0;i<plans[t].count;i++){
                         if(first<hidden)loc[rows]=t*chosen+i;
-                        if(direct_rows)out[rows]=a.result+(t*chosen+i)*hidden;
+                        if(direct_rows || paired)out[rows]=a.result+(t*chosen+i)*hidden;
                         w[rows]=plans[t].ptr[r][i];
                         x[rows++]=side[0].post[t].x;
                     }
                     if(rows){
-                        host.submit_rows(rows,w,x,direct_rows?out:nullptr,first);
+                        host.submit_rows(rows,w,x,(direct_rows || paired)?out:nullptr,first);
                         if(first<hidden)tail=extra.start_partial(r,first,rows,w,loc);
                     }
                     else host.disarm();
                     at=n;
                 }else submit();
                 extra.begin(r);
+                if(r==1 && estimate){
+                    verify::estimate_experts(a.state,estimated,n,d.layer[l+1],score_device,d.stream);
+                    HIP_OK(hipEventRecord(buffers[r]->prediction,d.stream));
+                }
                 if(version>=2){
                     verify::Group g{};
                     g.state=a.state;
@@ -499,12 +536,23 @@ public:
                 if(rows){
                     // Let the OS use both producer cores during larger
                     // jobs. Always wait for completion before gathering.
-                    if(balance && rows>=2)
+                    if(anticipate){
+                        int delay=35+84*(rows-1)+(first==hidden?15*rows:0);
+                        std::this_thread::sleep_for(std::chrono::microseconds(delay));
+                    }else if(balance && rows>=2)
                         std::this_thread::sleep_for(std::chrono::microseconds(70*(rows-1)));
                     if(first<hidden)extra.finish_partial(r,d,a.state,host,tail);
+                    if constexpr(requires{source.plan_reads(reads,*assist_store,l,n,read_scores);}){
+                        if(r==1 && estimate){
+                            // Read the snapshot without reserving or promoting any
+                            // slots. run.both joins before either rank uses reads.
+                            HIP_OK(hipEventSynchronize(buffers[r]->prediction));
+                            source.plan_reads(reads,*assist_store,l+1,n,read_scores);
+                        }
+                    }
                     host.drain();
                     int row=0;
-                    if(!direct_rows)for(int t=0;t<n;t++)for(int i=0;i<plans[t].count;i++)
+                    if(!direct_rows && !paired)for(int t=0;t<n;t++)for(int i=0;i<plans[t].count;i++)
                         std::copy_n(host.y(row++),first,a.result+(t*chosen+i)*hidden);
                 }
                 while(at<n){
@@ -545,7 +593,14 @@ public:
         });
         if(n>=4 && wide_wait>=0)
             for(int r=0;r<2;r++)run.cpu[r]->exchange_wait(old_wait[r]);
-        for(int t=0;t<n;t++){
+        if constexpr(!std::is_same_v<OnScores,std::nullptr_t>)on_scores();
+        if(sampled_draft){
+            // Scores are host-visible after the join above. Check every row
+            // (including rejected suffixes) while the draft keys are in flight.
+            run.both([&](int r){
+                for(int t=r;t<n;t+=2)top[t]=top_id(logits(0,t),logits(1,t));
+            },false);
+        }else for(int t=0;t<n;t++){
             int i=t*verify::peak_parts;
             top[t]=compact ? verify::winner(side[0].peaks+i,side[1].peaks+i,verify::peak_parts)
                            : top_id(logits(0,t),logits(1,t));

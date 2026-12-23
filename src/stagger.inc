@@ -2,21 +2,20 @@
 // subgroup A the GPUs run attention for B in the same layer. While the
 // CPU works on B the GPUs can start A in the following layer. The last
 // gather of each subgroup is ordered before that subgroup's next join.
-template<class Source> void stagger(int n,Source& source,std::span<const Segment> pack={}){
+template<class Source> void stagger(int n,Source& source,std::span<const Segment> pack={},bool overlap_assist=false){
     require(n>=2 && n<=6 && (run.c[0]->mode&256) && (run.c[1]->mode&256),
             "staggered verifier configuration");
     struct Slice{int first,size;};
     Slice part[2]={{0,n/2},{n/2,n-n/2}};
+    // Keep a client's whole causal history in one slice. The two
+    // rollback slots are indexed by client.
+    const bool paired=pack.size()==2;
+    if(paired){
+        part[0]={0,pack[0].n};
+        part[1]={pack[1].offset,pack[1].n};
+    }
+    Assist waiting(buffers);
     Plan plans[Max];
-    auto drain=[&](int r,Slice prev){
-        auto& host=*run.cpu[r];auto& a=side[r];
-        host.drain();
-        if(direct_rows)return;
-        int j=0;
-        for(int t=prev.first;t<prev.first+prev.size;t++)
-            for(int i=0;i<plans[t].count;i++)
-                std::copy_n(host.y(j++),hidden,a.result+(t*chosen+i)*hidden);
-    };
     auto gather=[&](int r,Slice prev){
         auto& d=*run.c[r];auto& a=side[r];verify::Masks m{};
         for(int j=0;j<prev.size;j++)m.row[j]=plans[prev.first+j].mask;
@@ -50,6 +49,7 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             if(split)fetch_grams(r,base,width);
             verify::first(state,width,d.layer[l],d.stream,split);
             if(pack.empty())verify::cache_sequence(state,a.index+base,a.undo,start+base,width,d.layer[l],d.stream,base);
+            else if(paired)packed_attention(r,l,pack.subspan(pass%2,1),pass%2);
             else packed_attention(r,l,pack.subspan(base,width),base);
             verify::parallel_outputs(state,width,d.layer[l],d.stream);
             d.announce(0);
@@ -59,11 +59,12 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             d.await_peer(*run.c[1-r],0);
             verify::route(a.state+base,side[1-r].state+base,width,d.layer[l],a.published+base,d.route_opt,d.stream);
             HIP_OK(hipEventRecord(d.completed,d.stream));
+            // The previous slice uses disjoint state. It must finish
+            // before its gather, and record used before the next upload.
+            // Keep this slice's route off that dependency chain.
+            if(waiting.jobs)waiting.compute(r,d,a.state+prev.first);
             verify::shared(a.state+base,width,d.layer[l],device_lut(d.hot.get()),d.stream);
-            if(pass){
-                run.watch.ranks[r].set("stagger_drain");
-                drain(r,prev);
-            }else{
+            if(!pass){
                 // The first group can pre-wake its CPU team once the
                 // local output projection finishes. The route completion
                 // event below still guards publication of the actual rows.
@@ -88,6 +89,7 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             if(pack.empty())extra.select(plans+base,width,6,2,1,heat);
             else extra.select(plans+base,width,assist_min,assist_max,1,heat,second_min);
         }
+        bool defer=overlap_assist && extra.jobs && pass+1<2*layers;
         if(trace_cost){
             const u8* seen[Max*chosen];int different=0;
             for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].count;i++){
@@ -102,11 +104,16 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
             auto& host=*run.cpu[r];auto& a=side[r];
             const u8* w[Max*chosen];const u16* x[Max*chosen];u16* out[Max*chosen];int rows=0;
             for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].count;i++){
-                if(direct_rows)out[rows]=a.result+(t*chosen+i)*hidden;
+                out[rows]=a.result+(t*chosen+i)*hidden;
                 w[rows]=plans[t].ptr[r][i];x[rows++]=side[0].post[t].x;
             }
-            if(rows)host.submit_rows(rows,w,x,direct_rows?out:nullptr);
-            else host.disarm();
+            // The two slices own disjoint inputs, results and plans.
+            // Reuse the host job descriptor only after its workers finish.
+            auto publish=[&]{
+                if(rows)host.submit_rows(rows,w,x,out);
+                else host.disarm();
+            };
+            if(!pass)publish();
             extra.begin(r);
             verify::Group g{};g.state=a.state;
             for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].local;i++){
@@ -114,13 +121,23 @@ template<class Source> void stagger(int n,Source& source,std::span<const Segment
                 g.weights[g.count++]=extra.resolve(r,d,plans[t].ids[i]);
             }
             verify::repeated(g,device_lut(d.hot.get()),3,d.stream);
-            extra.compute(r,d,a.state+base);
+            // Queue this slice's GPU work while the other slice finishes
+            // on the CPU. Its gather must remain after the host fence.
+            // Scheduling idea from wanga10000's WANGA_SPEED_4.
+            if(pass){
+                run.watch.ranks[r].set("stagger_drain");
+                host.drain();
+                publish();
+            }
+            if(!defer)extra.compute(r,d,a.state+base);
             if(pass)gather(r,prev);
             if(pass==2*layers-1){
-                drain(r,part[1]);
+                host.drain();
                 gather(r,part[1]);
             }
         },false);
+        if(defer)waiting=extra;
+        else waiting.jobs=0;
         if(trace_cost)cost.tick(cost.experts);
     }
 }

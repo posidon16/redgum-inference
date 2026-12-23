@@ -7,6 +7,7 @@ from jinja2.exceptions import TemplateError
 import serve
 import vision_input
 import protocols
+import generation
 
 HOST='127.0.0.1'
 LAN=ipaddress.ip_network('127.0.0.1/32')
@@ -82,7 +83,8 @@ def prepare(body):
             fn=tc['function']
             if isinstance(fn['arguments'],str):fn['arguments']=json.loads(fn['arguments'] or '{}')
             if not isinstance(fn['arguments'],dict):raise ValueError('Invalid call arguments')
-    prompt=RENDER.template.render(messages=messages,tools=tools,enable_thinking=False,add_generation_prompt=True)
+    prompt=RENDER.template.render(messages=messages,tools=tools,add_generation_prompt=True,
+                                  **generation.template_options(body))
     if images:
         order=[]
         def marker(m):
@@ -100,7 +102,8 @@ def prepare(body):
             # always enforces the final budget after decoding.
             remaining=serve.MAX_CTX-vision_input.prompt_length(ids,images)
         data['max_tokens']=min(8192,remaining)
-    data.update(prompt=ids,stream=True,stream_options=dict(include_usage=True))
+    data.update(prompt=ids,stream=True,stream_options=dict(include_usage=True),
+                temperature=generation.request_temperature(body),redgum_reasoning=prompt.endswith('<think>'))
     if images:
         if len(images)>vision_input.MAX_IMAGES or ids.count(vision_input.IMAGE)!=len(images):
             raise ValueError("Invalid image count")
@@ -238,6 +241,7 @@ class Chat(BaseHTTPRequestHandler):
                 if value.get("tool_calls"):mark("tool")
                 elif (value.get("content") or "").strip():mark("text")
         out=[]
+        reasoning=[]
         def emit(s):
             if not s:return
             if wire:wire.write(s)
@@ -267,6 +271,11 @@ class Chat(BaseHTTPRequestHandler):
                 if item['finish_reason']:reason=item['finish_reason']
                 if self.measure and raw is None and item.get('text'):
                     raw=time.monotonic()-self.start_time
+                thought=item.get('reasoning_content')
+                if thought:
+                    if wire:wire.think(thought)
+                    elif stream:delta(dict(reasoning_content=thought))
+                    else:reasoning.append(thought)
                 pending+=item.get('text') or ''
                 if not names:
                     emit(pending);pending=''
@@ -293,6 +302,7 @@ class Chat(BaseHTTPRequestHandler):
             events.write(b'data: [DONE]\n\n',final=True)
         else:
             message=dict(role='assistant',content=''.join(out) or (None if calls else ''))
+            if reasoning:message['reasoning_content']=''.join(reasoning)
             if calls:message['tool_calls']=calls
             self.reply(200,dict(info,usage=usage,choices=[dict(index=0,message=message,finish_reason=reason)]))
 

@@ -52,17 +52,34 @@ def response_turns(body):
     if isinstance(items, str):
         yield dict(role="user", content=items)
         return
-    pending = []
+    # One assistant turn may span a reasoning item, a text message and
+    # several parallel calls. Reassemble it before rendering the template.
+    pending = None
     for item in items:
         kind = item.get("type", "message")
         if kind == "reasoning":
+            if pending:
+                yield pending
+            content = item.get("content") or []
+            thought = "".join(p["text"] for p in content if p["type"] == "reasoning_text")
+            pending = dict(role="assistant", content="", reasoning_content=thought) if thought else None
             continue
         if kind == "function_call":
-            pending.append(call(item["call_id"], qualified(item.get("namespace"), item["name"]), item["arguments"]))
+            if pending is None:
+                pending = dict(role="assistant", content="")
+            pending.setdefault("tool_calls", []).append(
+                call(item["call_id"], qualified(item.get("namespace"), item["name"]), item["arguments"]))
+            continue
+        if kind == "message" and item["role"] == "assistant":
+            if pending and (pending["content"] or pending.get("tool_calls")):
+                yield pending
+                pending = None
+            pending = pending or dict(role="assistant")
+            pending["content"] = parts(item["content"])
             continue
         if pending:
-            yield dict(role="assistant", content="", tool_calls=pending)
-            pending = []
+            yield pending
+            pending = None
         if kind == "function_call_output":
             yield dict(role="tool", tool_call_id=item["call_id"], content=parts(item["output"]))
         elif kind == "message":
@@ -70,7 +87,7 @@ def response_turns(body):
         else:
             raise ValueError("Unsupported input item")
     if pending:
-        yield dict(role="assistant", content="", tool_calls=pending)
+        yield pending
 
 
 def anthropic_turns(body):
@@ -83,7 +100,7 @@ def anthropic_turns(body):
         if isinstance(content, str):
             yield dict(role=role, content=content)
             continue
-        blocks, calls = [], []
+        blocks, calls, thoughts = [], [], []
         for p in content:
             if p["type"] == "tool_result" and role == "user":
                 if blocks:
@@ -93,11 +110,14 @@ def anthropic_turns(body):
             elif p["type"] == "tool_use" and role == "assistant":
                 calls.append(call(p["id"], p["name"], p["input"]))
             elif p["type"] in ("thinking", "redacted_thinking") and role == "assistant":
-                continue
+                if p["type"] == "thinking":
+                    thoughts.append(p["thinking"])
             else:
                 blocks.append(p)
-        if blocks or calls:
+        if blocks or calls or thoughts:
             turn = dict(role=role, content=parts(blocks))
+            if thoughts:
+                turn["reasoning_content"] = "".join(thoughts)
             if calls:
                 turn["tool_calls"] = calls
             yield turn
@@ -107,7 +127,32 @@ def normalize(path, body):
     if path == CHAT:
         return body
     resp = path == RESPONSES
-    out = {k: body[k] for k in ("model", "stream", "temperature", "top_p") if k in body}
+    out = {k: body[k] for k in ("model", "stream", "temperature", "top_p", "seed",
+                                     "reasoning_effort", "chat_template_kwargs") if k in body}
+    if resp:
+        reasoning = body.get("reasoning")
+        if reasoning is not None:
+            if not isinstance(reasoning, dict):
+                raise ValueError("Invalid reasoning")
+            if reasoning.get("effort") is not None:
+                out["reasoning_effort"] = reasoning["effort"]
+    else:
+        config = body.get("output_config", {})
+        if not isinstance(config, dict):
+            raise ValueError("Invalid output config")
+        if "effort" in config:
+            out["reasoning_effort"] = config["effort"]
+        if "thinking" in body:
+            thinking = body["thinking"]
+            if not isinstance(thinking, dict) or thinking.get("type") not in ("disabled", "enabled", "adaptive"):
+                raise ValueError("Invalid thinking mode")
+            if thinking["type"] == "disabled":
+                out["reasoning_effort"] = "none"
+            else:
+                opts = out.get("chat_template_kwargs", {})
+                if not isinstance(opts, dict):
+                    raise ValueError("Invalid template options")
+                out["chat_template_kwargs"] = dict(opts, enable_thinking=True)
     out["messages"] = list(response_turns(body) if resp else anthropic_turns(body))
     limit = body.get("max_output_tokens" if resp else "max_tokens")
     if limit is not None:
@@ -150,6 +195,8 @@ class Output:
         self.events = events
         self.responses = path == RESPONSES
         self.parts = []
+        self.thoughts = []
+        self.reason_id = key('rs')
         self.sequence = 0
         self.items = []
         self.item_id = key("msg")
@@ -177,20 +224,55 @@ class Output:
     def message(self, status, content):
         return dict(id=self.item_id, type="message", status=status, role="assistant", content=content)
 
+    def think(self, value):
+        if self.parts or self.items:
+            raise ValueError("Unexpected late reasoning")
+        if not self.thoughts:
+            if self.responses:
+                item = dict(id=self.reason_id, type="reasoning", status="in_progress", summary=[], content=[])
+                self.send("response.output_item.added", output_index=0, item=item)
+            else:
+                self.send("content_block_start", index=0,
+                          content_block=dict(type="thinking", thinking="", signature=""))
+        self.thoughts.append(value)
+        if self.responses:
+            self.send("response.reasoning_text.delta", output_index=0, item_id=self.reason_id,
+                      content_index=0, delta=value)
+        else:
+            self.send("content_block_delta", index=0, delta=dict(type="thinking_delta", thinking=value))
+
+    def close_reasoning(self, status):
+        if not self.thoughts:
+            return
+        thought = "".join(self.thoughts)
+        self.thoughts.clear()
+        if self.responses:
+            item = dict(id=self.reason_id, type="reasoning", status=status, summary=[],
+                        content=[dict(type="reasoning_text", text=thought)])
+            self.send("response.reasoning_text.done", output_index=0, item_id=self.reason_id,
+                      content_index=0, text=thought)
+            self.send("response.output_item.done", output_index=0, item=item)
+        else:
+            # Redgum is a local provider and cannot sign Anthropic blocks.
+            item = dict(type="thinking", thinking=thought, signature="")
+            self.send("content_block_stop", index=0)
+        self.items.append(item)
+
     def write(self, value):
         if not self.parts:
+            self.close_reasoning('completed')
             if self.responses:
-                self.send("response.output_item.added", output_index=0, item=self.message("in_progress", []))
-                self.send("response.content_part.added", item_id=self.item_id, output_index=0, content_index=0,
+                self.send("response.output_item.added", output_index=len(self.items), item=self.message("in_progress", []))
+                self.send("response.content_part.added", item_id=self.item_id, output_index=len(self.items), content_index=0,
                           part=dict(type="output_text", text="", annotations=[]))
             else:
-                self.send("content_block_start", index=0, content_block=dict(type="text", text=""))
+                self.send("content_block_start", index=len(self.items), content_block=dict(type="text", text=""))
         self.parts.append(value)
         if self.responses:
-            self.send("response.output_text.delta", item_id=self.item_id, output_index=0,
+            self.send("response.output_text.delta", item_id=self.item_id, output_index=len(self.items),
                       content_index=0, delta=value, logprobs=[])
         else:
-            self.send("content_block_delta", index=0, delta=dict(type="text_delta", text=value))
+            self.send("content_block_delta", index=len(self.items), delta=dict(type="text_delta", text=value))
 
     def close_text(self, status):
         if not self.parts:
@@ -199,13 +281,13 @@ class Output:
         if self.responses:
             part = dict(type="output_text", text=value, annotations=[], logprobs=[])
             item = self.message(status, [part])
-            fields = dict(item_id=self.item_id, output_index=0, content_index=0)
+            fields = dict(item_id=self.item_id, output_index=len(self.items), content_index=0)
             self.send("response.output_text.done", **fields, text=value, logprobs=[])
             self.send("response.content_part.done", **fields, part=part)
-            self.send("response.output_item.done", output_index=0, item=item)
+            self.send("response.output_item.done", output_index=len(self.items), item=item)
         else:
             item = dict(type="text", text=value)
-            self.send("content_block_stop", index=0)
+            self.send("content_block_stop", index=len(self.items))
         self.items.append(item)
 
     def tool(self, tc):
@@ -234,6 +316,7 @@ class Output:
 
     def finish(self, reason, usage, calls):
         state = "incomplete" if reason == "length" else "completed"
+        self.close_reasoning(state)
         self.close_text(state)
         for tc in calls:
             self.tool(tc)
@@ -242,7 +325,8 @@ class Output:
         consumed = dict(input_tokens=total, output_tokens=usage["completion_tokens"])
         if self.responses:
             consumed.update(input_tokens_details=dict(cached_tokens=cached),
-                            output_tokens_details=dict(reasoning_tokens=0), total_tokens=usage["total_tokens"])
+                            output_tokens_details=usage.get("completion_tokens_details", dict(reasoning_tokens=0)),
+                            total_tokens=usage["total_tokens"])
             self.body.update(status=state, usage=consumed)
             if reason == "length":
                 self.body["incomplete_details"] = dict(reason="max_output_tokens")

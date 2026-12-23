@@ -215,22 +215,27 @@ template<bool Split=false,class FrameT> __global__ void balance(FrameT* a,Link l
 // The first 50 workgroups of a 128-thread projection can perform
 // all 200 wave reductions while the remaining groups project x.
 // The next kernel consumes these partials in the original tree.
-template<int Unroll=16>
+template<int Unroll=16,int N=1>
 __device__ __forceinline__ void link_waves(State* a,Link link){
     const int wave=blockIdx.x*4+threadIdx.x/32;
     const int row=wave/8;
-    const U* h=(const U*)a->h;
-    float v=0;
+    float v[N]={};
     #pragma unroll Unroll
     for(int j=wave%8*32+threadIdx.x%32;j<20480;j+=256){
         // Fetch the link before converting h. On gfx1201 this lets
         // the compiler overlap the two streams of memory requests.
         float coeff=row==24?0.f:link.fn[row*20480+j];
-        float z=widen(h[j]);
-        v+=z*(row==24?z:coeff);
+        #pragma unroll
+        for(int t=0;t<N;t++){
+            float z=widen(reinterpret_cast<const U*>(a[t].h)[j]);
+            v[t]+=z*(row==24?z:coeff);
+        }
     }
-    float q=sum(v);
-    if(!(threadIdx.x&31))a->raw[8+wave]=q;
+    #pragma unroll
+    for(int t=0;t<N;t++){
+        float q=sum(v[t]);
+        if(!(threadIdx.x&31))a[t].raw[8+wave]=q;
+    }
 }
 template<class FrameT> __device__ __forceinline__ void residual_body(FrameT* a,const U* peer,const U* partial){
     int k=blockIdx.x*256+threadIdx.x;

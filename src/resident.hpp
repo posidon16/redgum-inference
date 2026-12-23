@@ -53,7 +53,7 @@ struct Guard {
         if(kb("SwapFree:")+131072<swap)
             require(no_service_swap(),"swap growth");
     }
-    void throttle()const{
+    int throttle()const{
         int sample=temp();
         if(sample>=73000){
             fprintf(stderr,"NVMe pause at %.1f C\n",sample*.001);
@@ -66,6 +66,7 @@ struct Guard {
             }while(sample>65500);
             fprintf(stderr,"NVMe resumed at %.1f C\n",sample*.001);
         }
+        return sample;
     }
 };
 struct Pool {

@@ -6,6 +6,7 @@
 #include "prompt_pipe.hpp"
 #include "workspace.hpp"
 #include "prompt_reads.hpp"
+#include "prompt_checks.hpp"
 #include "prefix_cache.hpp"
 #include "vision.hpp"
 
@@ -195,6 +196,7 @@ struct PromptRunner {
             }
         };
         std::future<void> lookahead;
+        std::future<void> draft_reads[2];
         if(part[0]->arena){
             if constexpr(requires{source.data.transfers->commit();})source.data.transfers->commit();
             for(auto& d:part)d->arena->layout(d->p,std::min<int>(ids.size()-start,capacity));
@@ -231,8 +233,22 @@ struct PromptRunner {
             });
             run.both([&](int r){part[r]->begin(base,n,embeddings.data());});tick(0);
             int assignments=0,active=0;
+            PromptChecks probes;
             for(int l=0;l<layers;l++){
-                source.check();
+                if constexpr(requires{source.check(probes,l);})source.check(probes,l);
+                else source.check();
+                // At layer 15 both Engram reads needed by this chunk
+                // have finished. Avoid all extra threads on a cache hit.
+                if constexpr(requires{source.data.guard.check();}){
+                    if(l==15 && base==start){
+                        for(int r=0;r<2;r++){
+                            auto* w=part[r]->arena.get();
+                            if(w && w->draft_prefix()>w->retained)
+                                draft_reads[r]=std::async(std::launch::async,
+                                    [&,w]{w->prefetch_draft(source.data.guard);});
+                        }
+                    }
+                }
                 bool has=l==1||l==14;
                 if(has){
                     if(prefetch){
@@ -276,6 +292,7 @@ struct PromptRunner {
             int end=std::min(ahead_start+capacity,int(continuation.size()));
             ahead_prefix.assign(continuation.begin(),continuation.begin()+end);
         }
+        for(auto& read:draft_reads)if(read.valid())read.get();
         if(more && part[0]->arena && part[0]->arena->draft && part[0]->arena->extra){
             for(auto& d:part)d->arena->defer();
         }else if(part[0]->arena && part[0]->arena->extra){
@@ -295,6 +312,7 @@ struct PromptRunner {
 struct ResidentPrompt{
     Dynamic& data;
     void check(){data.guard.check();data.guard.throttle();}
+    void check(PromptChecks& probes,int layer){probes.layer(data.guard,layer);}
     void before(int l,const Groups& groups){
         if(!data.active)return;
         u16 counts[experts];

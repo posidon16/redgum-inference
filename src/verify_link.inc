@@ -72,25 +72,30 @@ __global__ void tiled_byte(State* __restrict__ a,Quant w,ds::Link link){
 
 // Preserve each dot product's scalar order while sharing one decoded
 // MXFP8 weight stream across all active verification positions.
+struct LinkMatrix {const B *code,*scale;};
 template<int N,bool gate>
-__global__ void native_links(State* __restrict__ a,Quant w,Quant kv,ds::Link link){
-    // These two paths share one register allocation. Limiting link
-    // unrolling helps the FP8 waves keep more memory requests in flight.
-    if(blockIdx.x<50){ds::link_waves<8>(a+blockIdx.y,link);return;}
-    int r=((blockIdx.x-50)+blockIdx.y*(gridDim.x-50))*4+threadIdx.x/32;
+__global__ void native_links(State* __restrict__ a,LinkMatrix data,LinkMatrix kv,const float* fn){
+    // Each of the first 50 workgroups handles one part of the link
+    // for the whole batch, reading each FP32 coefficient just once.
+    if(blockIdx.x<50){
+        ds::Link link{};
+        link.fn=fn;
+        ds::link_waves<8,N>(a,link);
+        return;
+    }
+    int r=(blockIdx.x-50)*4+threadIdx.x/32;
     int lane=threadIdx.x&31;
     unsigned from=gate?offsetof(State,work)+offsetof(ds::Post,x):offsetof(State,x);
     unsigned to=gate?offsetof(State,gated):offsetof(State,qr);
     if constexpr(!gate){
-        if(r>=1280){w=kv;r-=1280;to=offsetof(State,key);}
+        if(r>=1280){data=kv;r-=1280;to=offsetof(State,key);}
     }
-    if(r>=w.rows)return;
-    w.width=5120;
+    Quant w{5120,0,ds::mx8,data.code,data.scale,nullptr,nullptr,nullptr};
     float sums[N]={};
     #pragma unroll 4
     for(int col=lane*8;col<5120;col+=256){
         float v[8];
-        ds::native_coefficients<ds::mx8>(w,r,col,v);
+        ds::native_coefficients<ds::mx8,true>(w,r,col,v);
         accumulate<N,true>(sums,a,from,col,v);
     }
     #pragma unroll
@@ -103,11 +108,10 @@ __global__ void native_links(State* __restrict__ a,Quant w,Quant kv,ds::Link lin
 
 template<int N> void dispatch_tile(State* a,int part,const ds::Layer& l,Stream s){
     if(part==0 && l.qa.bits==ds::mx8){
-        dim3 g(50+(448+N-1)/N,N);
-        native_links<N,false><<<g,128,0,s>>>(a,l.qa,l.kv,l.attn);
+        native_links<N,false><<<50+448,128,0,s>>>(a,{l.qa.q,l.qa.sc},{l.kv.q,l.kv.sc},l.attn.fn);
     }else if(part==1 && l.gu.bits==ds::mx8){
-        dim3 g(50+(l.gu.rows/4+N-1)/N,N);
-        native_links<N,true><<<g,128,0,s>>>(a,l.gu,{},l.ffn);
+        if(l.gu.rows%4)throw std::runtime_error("shared gate extent");
+        native_links<N,true><<<50+l.gu.rows/4,128,0,s>>>(a,{l.gu.q,l.gu.sc},{},l.ffn.fn);
     }else if(part==0){
         constexpr int r=N==4?2:4;
         dim3 g(50+(1792/(4*r)+N-1)/N,N);

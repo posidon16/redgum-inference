@@ -2,6 +2,7 @@
 import argparse, json, os, secrets, subprocess, threading, time
 from pathlib import Path
 import vision_input
+import generation
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -38,25 +39,28 @@ class Formatter:
             check(isinstance(messages,list) and len(messages)>0,'Expected messages')
             for m in messages:
                 check(isinstance(m,dict) and m.get('role') in ('system','user','assistant') and isinstance(m.get('content'),str),'Text messages required')
-            opts=d.get('chat_template_kwargs',{})
-            check(isinstance(opts,dict),'Invalid template options')
-            args={k:opts[k] for k in ('enable_thinking','thinking','thinking_mode','drop_thinking','reasoning_effort') if k in opts}
-            if 'reasoning_effort' in d:args['reasoning_effort']=d['reasoning_effort']
+            args=generation.template_options(d)
             prompt=self.template.render(messages=messages,add_generation_prompt=True,**args)
             thinking=prompt.endswith('<think>')
         else:
             prompt=d.get('prompt')
+            # The adapter renders tool and image prompts itself. Route the
+            # model's initial reasoning by token ID before decoding text.
+            thinking=d.get('redgum_reasoning',False)
+            check(type(thinking) is bool,'Invalid reasoning flag')
         if isinstance(prompt,str):
             ids=self.tok.encode(prompt,add_special_tokens=False).ids
         else:
             check(isinstance(prompt,list) and all(type(i) is int and 0<=i<129280 for i in prompt),'Expected text or token IDs')
             ids=prompt
-        limit=d.get('max_completion_tokens',d.get('max_tokens',128))
+        # A short raw completion budget can end a thinking chat before
+        # the first answer token. Match the adapter's chat allowance.
+        default_limit=min(8192,MAX_CTX-len(ids)) if chat else 128
+        limit=d.get('max_completion_tokens',d.get('max_tokens',default_limit))
         check(0<len(ids)<MAX_CTX and type(limit) is int and 0<limit<=MAX_CTX-len(ids),f'Prompt and output must fit in {MAX_CTX} tokens')
-        temp=d.get('temperature',0.0)
+        temp=generation.request_temperature(d)
         p=d.get('top_p',1.0)
         seed=d.get('seed',secrets.randbits(63))
-        check(type(temp) in (int,float) and (temp==0 or 1e-6<=temp<=2),'Invalid temperature')
         check(type(p) in (int,float) and 1e-8<=p<=1,'Invalid top_p')
         check(type(seed) is int and 0<=seed<2**64,'Invalid seed')
         return (ids,limit,temp,p,seed),thinking
@@ -185,12 +189,17 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError,TemplateError,OverflowError,RecursionError) as e:
             return self.respond({'error':{'message':str(e),'type':'invalid_request_error'}},400)
         stream=d.get('stream',False)
+        split_reasoning=thinking
+        reasoning_tokens=0
         info={'model':NAME,'created':int(time.time()),'id':('chatcmpl-' if chat else 'cmpl-')+secrets.token_hex(12),
               'object':'chat.completion.chunk' if chat and stream else 'chat.completion' if chat else 'text_completion'}
         def choice(content=None,end=None):
             value={'index':0,'finish_reason':end}
             if chat:value['delta' if stream else 'message']=content or {}
-            else:value.update(text=(content or {}).get('content',''),logprobs=None)
+            else:
+                value.update(text=(content or {}).get('content',''),logprobs=None)
+                if content and 'reasoning_content' in content:
+                    value['reasoning_content']=content['reasoning_content']
             return value
         def send(data):
             self.wfile.write(('data: '+json.dumps(data)+'\n\n').encode())
@@ -214,12 +223,13 @@ class Handler(BaseHTTPRequestHandler):
                 fragment(fmt.tok.decode(pending,skip_special_tokens=False))
                 pending.clear()
         def emit(token):
-            nonlocal thinking,decoder
-            if chat and token in (128821,128822):
+            nonlocal thinking,decoder,reasoning_tokens
+            if thinking and token in (128821,128822):
                 flush()
                 decoder=decoders.DecodeStream(skip_special_tokens=False)
                 thinking=token==128821
                 return
+            if thinking:reasoning_tokens+=1
             pending.append(token)
             s=decoder.step(fmt.tok,token)
             if s is not None:
@@ -236,6 +246,8 @@ class Handler(BaseHTTPRequestHandler):
             flush()
             n=len(request[0])
             usage={'prompt_tokens':n,'completion_tokens':count,'total_tokens':n+count}
+            if split_reasoning:
+                usage['completion_tokens_details']={'reasoning_tokens':reasoning_tokens}
             if timing['cache_n']:
                 usage['prompt_tokens_details']={'cached_tokens':timing['cache_n']}
             if stream:

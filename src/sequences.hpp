@@ -106,15 +106,81 @@ public:
             s.extent=0;
         }
     }
+    // For two clients, share projections and expert weights during the
+    // proposal only. Each request has its own prefix, DSpark keys and RNG.
+    // Empty batches fall back to the independent path below.
+    struct PairDraft {
+        static constexpr int stride=spark::Engine::pair_width;
+        bool active=false;
+        int ids[2*stride]{};
+        std::array<int,2> take{};
+    };
+    PairDraft combined(std::span<const int> slots){
+        auto* d=verifier.head;
+        if(!d || !d->can_batch() || verifier.early_moves)return {};
+        require(slots.size()==2 && slots[0]!=slots[1],"draft pair");
+        constexpr int n=PairDraft::stride;
+        spark::Engine::PairInput info[2]{};
+        float temp[2]{};
+        int cap[2]{},start[2]{};
+        // Do not change the active binding or seed either ring until
+        // both requests have enough room for a draft.
+        for(int t=0;t<2;t++){
+            int k=slots[t];
+            require(k>=0 && k<4,"draft slot");
+            auto& j=jobs[k];
+            auto& q=j.proposals;
+            require(j.active && j.decoding && j.last!=1 && j.emitted>0 && j.emitted<j.limit && !q.queued(),
+                    "draft turn");
+            const int end=int(k==current?run.tokens.size():slot[k].tokens.size());
+            cap[t]=std::min(n,DraftPolicy::budget(end,j.limit-j.emitted,verifier.short_tail));
+            if(!cap[t])return {};
+            start[t]=std::max(end-spark::window,q.seeded);
+            require(end>=start[t] && start[t]>=0,"combined seed bounds");
+            temp[t]=j.temp;
+            info[t].token=j.last;
+            for(int r=0;r<2;r++){
+                auto& h=info[t].rank[r];
+                h.at=end;
+                for(int l=0;l<spark::stages;l++){
+                    h.keys[l]=slot[k].local[r].draft[l];
+                    require(h.keys[l] && (!t || info[0].rank[r].keys[l]!=h.keys[l]),"draft ring alias");
+                }
+            }
+        }
+        StepWatch::Token watch(run.watch,info[0].rank[0].at);
+        auto begin=std::chrono::steady_clock::now();
+        float gap[2*n]{};
+        PairDraft batch;batch.active=true;
+        for(int t=0;t<2;t++){
+            auto& q=jobs[slots[t]].proposals;
+            bind(slots[t],false);
+            int end=info[t].rank[0].at;
+            require(int(run.tokens.size())==end,"draft binding changed");
+            if(end>start[t])d->seed(start[t],end-start[t]);
+            q.seeded=end;
+        }
+        d->propose_two(info,batch.ids,gap);
+        for(int i=0;i<2;i++)
+            batch.take[i]=DraftPolicy::paired(gap+i*n,verifier.threshold,cap[i],temp[i]>0);
+        double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+        for(int i=0;i<2;i++){
+            auto& q=jobs[slots[i]].proposals;
+            q.drafting+=sec*.5;
+            q.skipped+=batch.take[i]==0;
+        }
+        return batch;
+    }
     // Build a ragged batch. Give every stream an anchor before assigning
     // the remaining verifier budget. Each draft sees only its own history.
-    template<class Sample> void step(Dynamic& source,std::span<const int> slots,int budget,Sample sample){
+    template<class Sample> void step(Dynamic& source,std::span<const int> slots,int budget,Sample sample,bool paired){
         bool full_scores=false;
         int ids[6]{},used=0;
         ServiceBlock::Segment pack[4];
         ServiceBlock::Request* requests[4];
         unsigned seen=0;
         require(slots.size()>=2 && slots.size()<=4 && budget>=int(slots.size()) && budget<=6,"batch size");
+        const auto batch=paired?combined(slots):PairDraft{};
         for(size_t i=0;i<slots.size();i++){
             int id=slots[i];
             require(id>=0 && id<4 && !(seen&(1u<<id)),"invalid stream batch");
@@ -130,27 +196,32 @@ public:
             int n=1;
             ids[used]=j.last;
             if(j.temp)full_scores=true;
-            else if(extra){
-                int cap=std::min(extra,DraftPolicy::budget(run.tokens.size(),j.limit-j.emitted,verifier.short_tail));
-                if(cap)n+=verifier.draft(q,run,source,j.last,ids+used,cap);
+            if(batch.active){
+                int add=batch.take[i];
+                require(add>=0 && add<=batch.stride && used+add<6,"combined row limit");
+                std::copy_n(batch.ids+i*batch.stride,add,ids+used+1);
+                n+=add;
+            }else if(paired || (!j.temp && extra)){
+                int cap=std::min(paired?PairDraft::stride:extra,DraftPolicy::budget(run.tokens.size(),j.limit-j.emitted,verifier.short_tail));
+                if(cap){
+                    require(used+cap<6,"draft row budget");
+                    using Mode=ServiceBlock::DraftMode;
+                    auto mode=paired?(j.temp?Mode::paired_sampled:Mode::paired_greedy):Mode::ordinary;
+                    n+=verifier.draft(q,run,source,j.last,ids+used,cap,nullptr,mode);
+                }
             }
             run.tokens.insert(run.tokens.end(),ids+used,ids+used+n);
             pack[i]=verifier.capture(used,n);
             used+=n;
         }
         verifier.verify_pack(run,source,std::span(pack,slots.size()),std::span(ids,used),
-                             std::span(requests,slots.size()),full_scores);
+                             std::span(requests,slots.size()),full_scores,paired,
+                             [&](int i,int row,int best){
+                                 auto& j=jobs[slots[i]];
+                                 return sample(verifier.row_logits(0,row),verifier.row_logits(1,row),
+                                               best,j.temp,j.top_p,j.rng);
+                             });
         for(size_t i=0;i<slots.size();i++){
-            auto& j=jobs[slots[i]];
-            // A sampled row commits exactly one known input token. Draw
-            // once from its own full target logits before the block is reused.
-            if(j.temp){
-                auto& q=j.proposals;
-                int row=pack[i].offset;
-                require(q.tail==1 && !q.head && pack[i].n==1,"sampled draft");
-                q.ready[0]=sample(verifier.row_logits(0,row),verifier.row_logits(1,row),
-                                  q.ready[0],j.temp,j.top_p,j.rng);
-            }
             bind(slots[i],false);
             run.tokens.resize(pack[i].pos+pack[i].keep);
         }

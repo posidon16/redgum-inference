@@ -2,5 +2,7 @@
 # 2384 hot expert slots. The existing v0.1 profile remains independent.
 source "$(dirname "${BASH_SOURCE[0]}")/dual-r9700.sh"
 export DS_SPARK_PROJECTION=5
+# Sampled DSpark only. Token value and estimated costs (ms) for 1–6 rows.
+export DS_SAMPLED_DRAFT_COSTS=22,29.4,32.44,42.50,52.50,65.50,72.50
 export DS_STAGGER_ARM_AFTER_ATTN=1
 export DS_SPINS=32 DS_DECODE_HINT_SPINS=2048 DS_WIDE_WAIT=2048

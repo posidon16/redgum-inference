@@ -113,12 +113,60 @@ template<int N,int bits> __global__ void reused(State* a,ds::OutputGroups matric
     }
 }
 #include "verify_known.inc"
+// Short speculative groups reuse the same MXFP8 weights for two to
+// four positions. Pass only the code and scale pointers for each matrix.
+// A coefficient is consumed once per wave, while inputs are reused.
+struct AttentionWeights {
+    const B* code[4];
+    const B* scale[4];
+    int width,rows;
+    unsigned from,to;
+};
+template<int N,bool grouped=false> __global__ void project_attention(State* a,AttentionWeights p){
+    constexpr int waves=grouped?8:4;
+    int lane=threadIdx.x%32,row=blockIdx.x*waves+threadIdx.x/32;
+    int g=blockIdx.y;
+    Quant w{p.width,p.rows,ds::mx8,p.code[g],p.scale[g],nullptr,nullptr,nullptr};
+    // Keep the grouped output projection's row addresses invariant
+    // through the column loop. The scale covers 32 rows and 32 columns.
+    if constexpr(grouped){
+        w.q+=row*w.width;
+        w.sc+=(row/32)*(w.width/32);
+    }
+    unsigned input=p.from+g*p.width*sizeof(U);
+    unsigned output=p.to+g*p.rows*sizeof(U);
+    float sums[N]={};
+    #pragma unroll 4
+    for(int col=lane*8;col<p.width;col+=256){
+        float v[8];
+        if constexpr(grouped)ds::native_coefficients<ds::mx8,true>(w,0,col,v);
+        ds::NativeVec x[N];
+        #pragma unroll
+        for(int t=0;t<N;t++){
+            auto src=reinterpret_cast<const U*>(reinterpret_cast<const B*>(a+t)+input);
+            __builtin_memcpy(&x[t],src+col,sizeof(x[t]));
+        }
+        if constexpr(!grouped)ds::native_coefficients<ds::mx8,true>(w,row,col,v);
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            #pragma unroll
+            for(int t=0;t<N;t++)sums[t]=__builtin_fmaf(v[i],widen(x[t][i]),sums[t]);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<N;t++){
+        float v=ds::sum(sums[t]);
+        if(!lane)reinterpret_cast<U*>(reinterpret_cast<B*>(a+t)+output)[row]=narrow(v);
+    }
+}
+
 #include "selected.inc"
 static bool selected_shapes=false;
 void specialize(bool enable){selected_shapes=enable;row_policy(enable?3:0);}
 template<int N> void project_many(State* a,const Quant* w,unsigned from,unsigned to,Stream s,
                                   int count=1,bool logits=false){
     ds::OutputGroups g{};
+    if(count<1 || count>4)throw std::runtime_error("projection group count");
     for(int i=0;i<count;i++){
         if(w[i].striped!=(w[i].bits==6) || w[i].bits!=w[0].bits || w[i].rows!=w[0].rows ||
            w[i].width!=w[0].width)throw std::runtime_error("block projection layout");
@@ -126,6 +174,21 @@ template<int N> void project_many(State* a,const Quant* w,unsigned from,unsigned
     }
     dim3 grid((w->rows+3)/4,count);
     if(w->bits==ds::mx8){
+        if constexpr(N>=2 && N<=4){
+            if(selected_shapes && !logits && !(w->rows%4) && (w->width==1280 || w->width==4096)){
+                AttentionWeights p{{},{},w->width,w->rows,from,to};
+                bool aligned=true;
+                for(int i=0;i<count;i++){
+                    p.code[i]=w[i].q;p.scale[i]=w[i].sc;
+                    aligned&=!(reinterpret_cast<uintptr_t>(w[i].q)&7);
+                }
+                if constexpr(N==2){
+                    if(aligned && count==4 && w->width==4096 && w->rows%8==0)
+                        return project_attention<N,true><<<dim3(w->rows/8,count),256,0,s>>>(a,p);
+                }
+                if(aligned)return project_attention<N><<<dim3(w->rows/4,count),128,0,s>>>(a,p);
+            }
+        }
         constexpr int waves=waves_per_group<N,ds::mx8>;
         dim3 native_grid((w->rows+waves-1)/waves,count);
         return reused<N,ds::mx8><<<native_grid,waves*32,0,s>>>(a,g,from,to,w->rows,logits);

@@ -46,26 +46,95 @@ __global__ void rotate_keys(const U* k,U* ring,int pos,int pitch,bool query){
     int row=query?t+128:((pos+t)&127);
     ring[row*512+j]=ds::roundtrip<false>(x);
 }
-void seed(Device d,const U* taps,int start,int n,Stream s){
+void project_seed(Device d,const U* taps,int start,int n,Stream s){
     if(n<1 || n>6 || start<0 || start+n>flash256::capacity)throw std::runtime_error("draft input range");
-    product_rows<15360,6>(d.main,taps,d.context,H,s,1,15360,H,n,start);
-    ds::rms<H><<<n,256,0,s>>>(d.context,d.norm);
+    int rows=packed_projection()?H/2:H;
+    product_rows<15360,6>(d.main,taps,packed_projection()?d.partial:d.context,rows,s,1,15360,rows,n,start);
+}
+// Gather once per value. Keep the thread ownership and reduction order
+// of ds::rms<H>, including the BF16 rounding after the projection.
+__global__ void join_seed(const U* left,const U* right,U* out,const float* weight){
+    constexpr int half=H/(2*256);
+    int i=threadIdx.x,j=blockIdx.x*(H/2)+i;
+    float x[2*half],sq=0;
+    #pragma unroll
+    for(int k=0;k<2*half;k++){
+        x[k]=widen((k<half?left:right)[j+(k%half)*256]);
+        sq+=x[k]*x[k];
+    }
+    float inv=1.f/sqrtf(ds::total<256>(sq)/float(H)+1e-20f);
+    #pragma unroll
+    for(int k=0;k<2*half;k++)out[blockIdx.x*H+i+256*k]=narrow(x[k]*inv*weight[i+256*k]);
+}
+void finish_seed(Device d,const U* left,const U* right,int start,int n,Stream s){
+    if(packed_projection())join_seed<<<n,256,0,s>>>(left,right,d.context,d.norm);
+    else ds::rms<H><<<n,256,0,s>>>(d.context,d.norm);
     for(auto& l:d.l){
         product_rows<H,6>(l.kv,d.context,d.keys,512,s,1,H,512,n);
         ds::rms<512><<<n,256,0,s>>>(d.keys,l.kv_norm);
         rotate_keys<<<n,512,0,s>>>(d.keys,l.cache,start,512,false);
     }
 }
+// Use the same 128-row addressing as rotate_keys. One block publishes
+// a single committed row of one stage, even when a group wraps.
+__global__ void commit_seed(Device d,const U* trial,int start){
+    int layer=blockIdx.y;
+    int offset=((start+blockIdx.x)&127)*512+threadIdx.x*2;
+    auto src=trial+layer*128*512+offset;
+    auto dst=d.l[layer].cache+offset;
+    dst[0]=src[0];dst[1]=src[1];
+}
+void publish_next(Device d,const U* trial,int pos,int n,Stream s){
+    commit_seed<<<dim3(n,3),256,0,s>>>(d,trial,pos);
+}
 __global__ void mix_rows(State* a,ds::Link link){
     ds::link_waves(a+blockIdx.y,link);
+}
+// The link and the two input projections read the same draft
+// batch and write independent fields. Give each group its own blocks.
+// All positions use the original ordered FMAs and wave reduction.
+template<int Batch>
+__global__ void draft_links_and_inputs(State* a,ds::Link link,const U* qa,const U* kv){
+    if(blockIdx.x<50){ds::link_waves<8,Batch>(a,link);return;}
+    int r=(blockIdx.x-50)*4+threadIdx.x/32;
+    bool key=r>=1280;
+    if(key)r-=1280;
+    int lane=threadIdx.x%32,rows=key?512:1280;
+    auto data=reinterpret_cast<const B*>(key?kv:qa);
+    ds::Quant q{H,rows,ds::mx8,data,data+rows*H,nullptr,nullptr,nullptr};
+    float acc[Batch]={};
+    #pragma unroll 1
+    for(int k=lane*8;k<H;k+=256){
+        float weights[8];
+        ds::native_coefficients<ds::mx8>(q,r,k,weights);
+        #pragma unroll
+        for(int t=0;t<Batch;t++){
+            ds::NativeVec x;
+            __builtin_memcpy(&x,a[t].x+k,16);
+            #pragma unroll
+            for(int j=0;j<8;j++)acc[t]=fmaf(weights[j],widen(x[j]),acc[t]);
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<Batch;t++){
+        U y=narrow(ds::sum(acc[t]));
+        if(!lane)(key?a[t].key:a[t].qr)[r]=y;
+    }
+}
+static void draft_inputs(State* a,const Stage& l,Stream s){
+    if(packed_projection()){
+        draft_links_and_inputs<N><<<50+(1280+512)/4,128,0,s>>>(a,l.attn,l.qa,l.kv);
+        return;
+    }
+    mix_rows<<<dim3(50,N),128,0,s>>>(a,l.attn);
+    product_rows<H>(l.qa,a->x,a->qr,1280,s);
+    product_rows<H>(l.kv,a->x,a->key,512,s);
 }
 void attention(Device d,int layer,int anchor,Stream s){
     auto& l=d.l[layer];
     auto a=d.a;
     verify::prepare_head<<<N,256,0,s>>>(a,l.attn.norm);
-    mix_rows<<<dim3(50,N),128,0,s>>>(a,l.attn);
-    product_rows<H>(l.qa,a->x,a->qr,1280,s);
-    product_rows<H>(l.kv,a->x,a->key,512,s);
+    draft_inputs(a,l,s);
     verify::normalization<<<dim3(3,N),256,0,s>>>(a,l.qr_norm,l.kv_norm,l.attn);
     product_rows<1280>(l.qb,a->qr,d.query,16384,s,1,stride,16384);
     rotate_keys<<<N,512,0,s>>>(a->key,l.cache,anchor,stride,true);
@@ -78,16 +147,32 @@ __global__ void ff_input(State* a,const float* norm){
     a+=blockIdx.x;
     ds::collapse_norm_body(a,a->work.x,norm);
 }
-__global__ void draft_router(State* a,const float* w){
-    a+=blockIdx.y;
-    int e=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x&31;
+// The first 50 blocks read the link weights for all draft rows.
+// The other blocks score independent experts. Preserve the lane
+// assignment, ordered FMAs and reduction tree of each dot product.
+template<int Batch>
+__global__ void draft_links_and_scores(State* a,ds::Link link,const float* w){
+    if(blockIdx.x<50){
+        ds::link_waves<8,Batch>(a,link);
+        return;
+    }
+    int block=blockIdx.x-50;
+    a+=block/32;
+    int e=(block%32)*4+threadIdx.x/32,lane=threadIdx.x%32;
     float z=0;
+    #pragma unroll 16
     for(int i=lane;i<H;i+=32)z=fmaf(w[H*e+i],widen(a->work.x[i]),z);
     z=ds::sum(z);
     if(!lane)a->score[e]=z;
 }
-__global__ void rank_three(State* a,const float* bias){
-    a+=blockIdx.x;
+// Both operations need the previous grid's output. They write
+// disjoint parts of the row, so they can run in the same launch.
+__global__ void draft_balance_and_rank(State* a,ds::Link link,const float* bias){
+    if(blockIdx.x==0){
+        if(threadIdx.x<32)ds::balance_lane<true>(a,link);
+        return;
+    }
+    a+=blockIdx.y;
     int i=threadIdx.x;
     __shared__ float weights[128],scores[128];
     float z=a->score[i];
@@ -106,6 +191,10 @@ __global__ void rank_three(State* a,const float* bias){
         for(int j=0;j<3;j++)denom+=weights[route.id[j]];
         route.weights[i]=weights[route.id[i]]*(1.5f/(denom+1e-20f));
     }
+}
+static void route_draft(State* a,const Stage& l,Stream s){
+    draft_links_and_scores<N><<<50+32*N,128,0,s>>>(a,l.ffn,l.router);
+    draft_balance_and_rank<<<dim3(2,N),128,0,s>>>(a,l.ffn,l.bias);
 }
 // A draft layer routes five positions to three experts each. Each thread
 // owns one of these 15 assignments. Pack two matching destinations into
@@ -127,19 +216,21 @@ __global__ void group_draft(State* a){
     a->raw[id]=float(before%2?0:(id+1)|(next<<4));
 }
 constexpr int gates_per_wave=2,outputs_per_wave=8,draft_waves=4;
-template<int K,int C> __device__ __forceinline__ void draft_group(
+template<int K,int C,int Bits=4> __device__ __forceinline__ void draft_group(
         State* a,const B* weights,const float* table,int packed){
     constexpr int G=gates_per_wave,O=outputs_per_wave,Waves=draft_waves;
     int lane=threadIdx.x%32,row=blockIdx.x*Waves+threadIdx.x/32;
     const U* x[C];U* y[C];
     #pragma unroll
     for(int i=0;i<C;i++){
-        int id=((packed>>(4*i))&15)-1;
+        int id=((packed>>(Bits*i))&((1<<Bits)-1))-1;
         auto& b=a[id/3];
         x[i]=K==H?b.work.x:b.all[id%3];
         y[i]=K==H?b.all[id%3]:b.gpu[id%3];
     }
-    auto base=weights+a[blockIdx.y/3].work.route.id[blockIdx.y%3]*mx::Raw::unit;
+    static_assert(Bits==4 || Bits==5);
+    int lead=Bits==4?int(blockIdx.y):(packed&31)-1;
+    auto base=weights+a[lead/3].work.route.id[lead%3]*mx::Raw::unit;
     if constexpr(K==F){
         auto p=base+2*mx::Raw::matrix+row*O*mx::Raw::down;
         U v[O][C];
@@ -211,10 +302,7 @@ void experts(Device d,int layer,const State* peer,Stream s,bool grouped){
     if(grouped)verify::join_rows<false><<<dim3(20,N),256,0,s>>>(a,peer);
     else for(int i=0;i<N;i++)ds::residual<<<20,256,0,s>>>(a+i,peer[i].a,a[i].a);
     ff_input<<<N,256,0,s>>>(a,l.ffn.norm);
-    mix_rows<<<dim3(50,N),128,0,s>>>(a,l.ffn);
-    ds::balance<true><<<dim3(1,N),32,0,s>>>(a,l.ffn);
-    draft_router<<<dim3(32,N),128,0,s>>>(a,l.router);
-    rank_three<<<N,128,0,s>>>(a,l.bias);
+    route_draft(a,l,s);
     product_rows<H>(l.gu,a->work.x,a->gated,2*F,s);
     shared_act<<<dim3(F/128,N),128,0,s>>>(a,d.table);
     product_rows<F>(l.down,a->inner,a->shared,H,s);
@@ -264,4 +352,5 @@ void walk(Device d,const State* peer,int anchor,Stream s){
     }
 }
 #include "spark_walk.inc"
+#include "spark_pair.inc"
 }

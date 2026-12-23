@@ -31,7 +31,8 @@ def check_formatter():
             {"model": adapter.serve.NAME, "messages": messages, "tools": tools}
         )
         rendered = adapter.FMT.template.render(
-            messages=messages, tools=tools, enable_thinking=False, add_generation_prompt=True
+            messages=messages, tools=tools, add_generation_prompt=True,
+            **adapter.generation.template_options({})
         )
         expected = adapter.FMT.tok.encode(rendered, add_special_tokens=False).ids
         if data["prompt"] != expected or names != ({"lookup"} if tools else set()):

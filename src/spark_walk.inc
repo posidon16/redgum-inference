@@ -74,16 +74,8 @@ void walk_grouped(Device d,const State* peer,int anchor,Stream s,float threshold
         top_two<true,stop><<<1,256,0,s>>>(d,t,threshold);
     }
 }
-// Every lane fetches its own contiguous logit once. The wave then
-// performs each full transition dot in the original arithmetic order.
-template<int Rows,int Unroll> __global__ void strip(Device d,const State* peer,int anchor,int t,float threshold){
-    static_assert(V/2%Rows==0 && Rows<=32);
-    if(t && d.margin[t-1]<threshold)return;
-    int first=(blockIdx.x*(blockDim.x/32)+threadIdx.x/32)*Rows;
-    if(first>=V)return;
-    int lane=threadIdx.x&31;
-    const float* z=first<V/2?d.a[t].logits+first:peer[t].logits+(first-V/2);
-    float bias=lane<Rows?z[lane]:0.f;
+template<int Rows,int Unroll,bool indexed>
+__device__ __forceinline__ float transition_dot(Device d,int anchor,int t,int lane,int first,int token){
     int prev=t?d.path[t-1]:anchor;
     using Vec=U __attribute__((ext_vector_type(8)));
     Vec a;
@@ -92,7 +84,8 @@ template<int Rows,int Unroll> __global__ void strip(Device d,const State* peer,i
     #pragma unroll Unroll
     for(int j=0;j<Rows;j++){
         Vec b;
-        __builtin_memcpy(&b,d.next+(first+j)*256+lane*8,16);
+        int id=indexed?__shfl(token,j,32):first+j;
+        __builtin_memcpy(&b,d.next+id*256+lane*8,16);
         float acc=0.f;
         #pragma unroll
         for(int i=0;i<8;i++)acc=fmaf(widen(a[i]),widen(b[i]),acc);
@@ -102,6 +95,22 @@ template<int Rows,int Unroll> __global__ void strip(Device d,const State* peer,i
         float final=__shfl(score,0,32);
         if(j==lane)result=final;
     }
+    return result;
+}
+
+// Every lane fetches its own contiguous logit once. The wave then
+// performs each full transition dot in the original arithmetic order.
+template<int Rows,int Unroll,bool indexed=false> __global__ void strip(Device d,const State* peer,int anchor,int t,float threshold){
+    constexpr int half=indexed?draft_rows:V/2;
+    static_assert(half%Rows==0 && Rows<=32);
+    if(t && d.margin[t-1]<threshold)return;
+    int first=(blockIdx.x*(blockDim.x/32)+threadIdx.x/32)*Rows;
+    if(first>=2*half)return;
+    int lane=threadIdx.x&31;
+    const float* z=first<half?d.a[t].logits+first:peer[t].logits+(first-half);
+    int token=indexed && lane<Rows?d.indices[first+lane]:0;
+    float bias=lane<Rows?z[lane]:0.f;
+    float result=transition_dot<Rows,Unroll,indexed>(d,anchor,t,lane,first,token);
     if(lane<Rows)d.scores[t*V+first+lane]=result+bias;
 }
 template<int Rows,int Unroll,int T>
@@ -125,7 +134,7 @@ __device__ __forceinline__ Leaders combine(Leaders a){
     }
     return a;
 }
-template<int B,int T,bool last>
+template<int B,int T,bool last,bool indexed=false>
 __global__ void pick(Device d,int t,float threshold){
     static_assert(T>=32 && T<=1024 && (T&(T-1))==0 && (!last || B==T));
     static_assert(3*B<=sizeof(State::raw)/sizeof(float));
@@ -139,9 +148,9 @@ __global__ void pick(Device d,int t,float threshold){
     if constexpr(last)v={tmp[i],tmp[i+B],int(tmp[i+2*B])};
     else{
         #pragma unroll
-        for(int offset=0;offset<V;offset+=B*T){
+        for(int offset=0;offset<(indexed?2*draft_rows:V);offset+=B*T){
             int j=blockIdx.x*T+i+offset;
-            if(j<V)v.add(d.scores[t*V+j],-__builtin_inff(),j);
+            if(j<(indexed?2*draft_rows:V))v.add(d.scores[t*V+j],-__builtin_inff(),indexed?d.indices[j]:j);
         }
     }
     v=combine<32>(v);
@@ -161,12 +170,74 @@ __global__ void pick(Device d,int t,float threshold){
         }
     }
 }
-template<int B,int T>
-void select_path(Device d,const State* peer,int anchor,Stream s,float threshold){
-    for(int t=0;t<N;t++){
-        strip<16,4><<<V/64,128,0,s>>>(d,peer,anchor,t,threshold);
-        pick<B,T,false><<<B,T,0,s>>>(d,t,threshold);
+template<int B,int T,bool indexed=false>
+void select_path(Device d,const State* peer,int anchor,Stream s,float threshold,int count=N){
+    for(int t=0;t<count;t++){
+        constexpr int rows=indexed?2*draft_rows:V;
+        strip<16,4,indexed><<<rows/64,128,0,s>>>(d,peer,anchor,t,threshold);
+        pick<B,T,false,indexed><<<B,T,0,s>>>(d,t,threshold);
         pick<B,B,true><<<1,B,0,s>>>(d,t,threshold);
+    }
+}
+
+// Only project the requested DSpark rows. Return original token IDs to
+// the Markov chain and to the target, including in the case of tied logits.
+__global__ void indexed_projection(State* a,ds::Quant w,const int* indices,int base){
+    int lane=threadIdx.x%32,q=blockIdx.x*4+threadIdx.x/32;
+    int row=indices[q]-base;
+    float sums[N]={};
+    #pragma unroll 1
+    for(int col=lane*8;col<w.width;col+=256){
+        float values[8];
+        ds::native_coefficients<ds::bf16_head>(w,row,col,values);
+        verify::accumulate<N,true>(sums,a,offsetof(State,x),col,values);
+    }
+    #pragma unroll
+    for(int t=0;t<N;t++){
+        float v=ds::sum(sums[t]);
+        if(!lane)a[t].logits[q]=v;
+    }
+}
+void indexed_head(Device d,ds::Quant w,int r,Stream s){
+    if(w.bits!=ds::bf16_head || w.rows!=V/2 || w.width!=H || r<0 || r>1)
+        throw std::runtime_error("draft vocabulary geometry");
+    verify::prepare_head<<<N,256,0,s>>>(d.a,d.outnorm);
+    indexed_projection<<<draft_rows/4,128,0,s>>>(d.a,w,d.indices+r*draft_rows,r*V/2);
+}
+// Each of the original 256 partial reductions compares 128 entries
+// per rank. Preserve those groups and the runner-up for confidence
+// calculations, without writing and reading a second score vector.
+__global__ void indexed_peaks(Device d,const State* peer,int anchor,int t,float threshold){
+    constexpr int rows=16,waves=16,per_rank=rows*waves/2;
+    static_assert(draft_rows==per_rank*peak_blocks);
+    if(t && d.margin[t-1]<threshold)return;
+    int i=threadIdx.x,lane=i&31,wave=i>>5;
+    bool right=wave>=waves/2;
+    int base=blockIdx.x*per_rank+(wave%(waves/2))*rows;
+    int at=base+(right?draft_rows:0);
+    int id=lane<rows?d.indices[at+lane]:0;
+    float bias=lane<rows?(right?peer:d.a)[t].logits[base+lane]:0.f;
+    float score=transition_dot<rows,8,true>(d,anchor,t,lane,at,id);
+    Leaders v{score+bias,-__builtin_inff(),id};
+    v=combine<rows>(v);
+    __shared__ Leaders best[waves];
+    if(!lane)best[wave]=v;
+    __syncthreads();
+    if(i<32){
+        if(i<waves)v=best[i];
+        v=combine<waves>(v);
+        if(!i){
+            float* tmp=d.a[t].raw;
+            tmp[blockIdx.x]=v.first;
+            tmp[blockIdx.x+peak_blocks]=v.second;
+            tmp[blockIdx.x+2*peak_blocks]=float(v.id);
+        }
+    }
+}
+void indexed_walk(Device d,const State* peer,int anchor,Stream s,float threshold){
+    for(int t=0;t<N;t++){
+        indexed_peaks<<<peak_blocks,512,0,s>>>(d,peer,anchor,t,threshold);
+        pick<peak_blocks,peak_blocks,true><<<1,peak_blocks,0,s>>>(d,t,threshold);
     }
 }
 
@@ -182,7 +253,7 @@ void test_walk(Device d,const State* peer,int anchor,Stream s,int variant,float 
             }
             break;
         case 3:walk_grouped<true,false>(d,peer,anchor,s,0.f);break;
-        case 5:select_path<256,128>(d,peer,anchor,s,threshold);break;
+        case peak_walk:select_path<peak_blocks,128>(d,peer,anchor,s,threshold);break;
         case 7:walk_grouped<true,true>(d,peer,anchor,s,threshold);break;
         default:throw std::runtime_error("draft walk variant");
     }

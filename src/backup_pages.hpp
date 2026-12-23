@@ -4,6 +4,30 @@
 #include <sys/mman.h>
 
 namespace flash {
+// The last attention group reads query before OB writes partial. One
+// expert can consume at most one row per input, so its gather and scatter
+// need only the first hidden*n elements after attention.
+template<class Prompt> inline void reuse_prompt_query(Prompt& p,size_t n){
+    static_assert(sizeof(float)==2*sizeof(u16));
+    static_assert(3*hidden+2*experts<=16384 && hidden%2==0);
+    p.partial=p.query+hidden*n;
+    p.peer=p.partial+hidden*n;
+    p.score=reinterpret_cast<float*>(p.peer+hidden*n);
+}
+
+// Publish a new prefix only after the corresponding read has succeeded.
+// The reusable I/O buffer beyond room must never become part of it.
+template<class Read> inline void fill_draft_prefix(size_t& retained,size_t& written,
+        size_t end,size_t batch,Read read){
+    require(batch>0,"empty draft read");
+    while(retained<end){
+        size_t len=std::min(end-retained,batch);
+        read(retained,len);
+        retained+=len;
+        written=std::max(written,retained);
+    }
+}
+
 // Anonymous memory used for a retained prompt backup. Only give credit
 // for pages both written on a previous successful save and still resident.
 // Uncertainty about residency must not weaken the reserve.

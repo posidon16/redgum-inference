@@ -30,7 +30,7 @@ public:
         for(int l=0;l<layers;l++)ends.rings[l]=layer[l].ring;
         for(int i=0;i<3;i++)ends.pairs[i]=layer[2+6*i].pair;
     }
-    // Valid only across slices and groups of one short, cached prompt.
+    // Valid only across slices and groups of one short prompt.
     // The coordinator owns the index, rank producers get immutable plans.
     AssistStore* borrowed=nullptr;
     void enable_staging(ServiceBlock& verifier){buffers=verifier.staging();}
@@ -106,14 +106,6 @@ private:
         struct Slice{int first,size;};
         Slice part[2]={{0,n/2},{n/2,n-n/2}};
         Plan plans[Max];
-        auto drain=[&](int r,Slice prev){
-            auto& host=*run.cpu[r];auto& a=side[r];
-            host.drain();
-            int j=0;
-            for(int t=prev.first;t<prev.first+prev.size;t++)
-                for(int i=0;i<plans[t].count;i++)
-                    std::copy_n(host.y(j++),hidden,a.result+(t*chosen+i)*hidden);
-        };
         auto gather=[&](int r,Slice prev){
             auto& d=*run.c[r];auto& a=side[r];verify::Masks m{};
             for(int j=0;j<prev.size;j++)m.row[j]=plans[prev.first+j].mask;
@@ -152,10 +144,7 @@ private:
                 verify::route(a.state+base,side[1-r].state+base,width,d.layer[l],a.published+base,d.route_opt,d.stream);
                 HIP_OK(hipEventRecord(d.completed,d.stream));
                 verify::shared(a.state+base,width,d.layer[l],device_lut(d.hot.get()),d.stream);
-                if(pass){
-                    run.watch.ranks[r].set("stagger_drain");
-                    drain(r,prev);
-                }else run.cpu[r]->arm();
+                if(!pass)run.cpu[r]->arm();
                 run.watch.ranks[r].set("route_sync");
                 HIP_OK(hipEventSynchronize(d.completed));
             },false);
@@ -176,12 +165,16 @@ private:
             run.both([&](int r){
                 Card& d=*run.c[r];d.select();
                 auto& host=*run.cpu[r];auto& a=side[r];
-                const u8* w[Max*chosen];const u16* x[Max*chosen];int rows=0;
+                const u8* w[Max*chosen];const u16* x[Max*chosen];u16* out[Max*chosen];int rows=0;
                 for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].count;i++){
+                    out[rows]=a.result+(t*chosen+i)*hidden;
                     w[rows]=plans[t].ptr[r][i];x[rows++]=side[0].post[t].x;
                 }
-                if(rows)host.submit_rows(rows,w,x,nullptr);
-                else host.disarm();
+                auto publish=[&]{
+                    if(rows)host.submit_rows(rows,w,x,out);
+                    else host.disarm();
+                };
+                if(!pass)publish();
                 extra.begin(r);
                 verify::Group g{};g.state=a.state+base;
                 for(int t=base;t<base+width;t++)for(int i=0;i<plans[t].local;i++){
@@ -189,10 +182,18 @@ private:
                     g.weights[g.count++]=extra.resolve(r,d,plans[t].ids[i]);
                 }
                 verify::repeated(g,device_lut(d.hot.get()),3,d.stream);
+                // As in stagger(), slices own disjoint input and result
+                // rows. Enqueue resident GPU work before waiting for the
+                // other slice, then fence before its gather and host reuse.
+                if(pass){
+                    run.watch.ranks[r].set("stagger_drain");
+                    host.drain();
+                    publish();
+                }
                 extra.compute(r,d,a.state+base);
                 if(pass)gather(r,prev);
                 if(pass==2*layers-1){
-                    drain(r,part[1]);
+                    host.drain();
                     gather(r,part[1]);
                 }
             },false);

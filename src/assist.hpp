@@ -14,23 +14,35 @@ struct Assist {
         Arena tx;
         u8* buf;
         u16 *gate_host,*gate_device;
-        hipEvent_t ready{},used{};
+        hipEvent_t ready{},used{},prediction{};
+        hipEvent_t inputs[cap]{},outputs[cap]{};
         bool reuse=false;
         explicit Lane(Card& d):tx(d.card){
             buf=d.allocate<u8>(cap*Resident::stride);
             gate_host=tx.pinned<u16>(3*mid);
             gate_device=tx.allocate<u16>(3*mid);
             HIP_OK(hipEventCreateWithFlags(&ready,hipEventDisableTiming));
+            for(int j=0;j<cap;j++){
+                HIP_OK(hipEventCreateWithFlags(&inputs[j],hipEventDisableTiming));
+                HIP_OK(hipEventCreateWithFlags(&outputs[j],hipEventDisableTiming));
+            }
+            HIP_OK(hipEventCreateWithFlags(&prediction,hipEventDisableTiming));
             HIP_OK(hipEventCreateWithFlags(&used,hipEventDisableTiming));
         }
         ~Lane(){
             (void)hipSetDevice(tx.card);
             (void)hipStreamSynchronize(tx.stream);
+            (void)hipEventDestroy(prediction);
+            for(int j=0;j<cap;j++){
+                (void)hipEventDestroy(inputs[j]);
+                (void)hipEventDestroy(outputs[j]);
+            }
             (void)hipEventDestroy(ready);(void)hipEventDestroy(used);
         }
     };
     std::unique_ptr<Lane> *lanes;
-    explicit Assist(std::unique_ptr<Lane>* buffers):lanes(buffers){}
+    bool phased;
+    explicit Assist(std::unique_ptr<Lane>* buffers,bool split=false):lanes(buffers),phased(split){}
     const u8* list[2][cap]{};
     int slot[6*cap]{},where[6*cap]{};
     int count=0,jobs=0;
@@ -149,8 +161,21 @@ struct Assist {
         if(!jobs)return;
         auto& a=*lanes[r];
         if(a.reuse)HIP_OK(hipStreamWaitEvent(a.tx.stream,a.used,0));
-        for(int j=0;j<count;j++)a.tx.put(address(r,j),list[r][j],Resident::stride);
-        HIP_OK(hipEventRecord(a.ready,a.tx.stream));
+        if(phased){
+            // The two input matrices precede the output matrix in every
+            // slot. Each dependency belongs to this rank and slot only.
+            constexpr size_t bytes=2*mx::Active::matrix;
+            for(int j=0;j<count;j++){
+                u8* dst=address(r,j);
+                a.tx.put(dst,list[r][j],bytes);
+                HIP_OK(hipEventRecord(a.inputs[j],a.tx.stream));
+                a.tx.put(dst+bytes,list[r][j]+bytes,Resident::stride-bytes);
+                HIP_OK(hipEventRecord(a.outputs[j],a.tx.stream));
+            }
+        }else{
+            for(int j=0;j<count;j++)a.tx.put(address(r,j),list[r][j],Resident::stride);
+            HIP_OK(hipEventRecord(a.ready,a.tx.stream));
+        }
     }
     void compute(int r,Card& d,ds::State* state){
         if(!jobs){
@@ -161,13 +186,17 @@ struct Assist {
             return;
         }
         auto& a=*lanes[r];
-        verify::Group g{};
-        g.state=state;g.count=jobs;
-        for(int i=0;i<jobs;i++){
-            g.loc[i]=where[i];g.weights[i]=address(r,slot[i]);
+        for(int j=0;j<(phased?count:1);j++){
+            verify::Group g{};
+            g.state=state;
+            for(int i=0;i<jobs;i++)if(!phased || slot[i]==j){
+                g.loc[g.count]=where[i];g.weights[g.count++]=address(r,slot[i]);
+            }
+            HIP_OK(hipStreamWaitEvent(d.stream,phased?a.inputs[j]:a.ready,0));
+            verify::repeated(g,device_lut(d.hot.get()),3,d.stream,phased?a.outputs[j]:nullptr);
         }
-        HIP_OK(hipStreamWaitEvent(d.stream,a.ready,0));
-        verify::repeated(g,device_lut(d.hot.get()),3,d.stream);
+        // Do not lend either slot to the next upload until every down
+        // projection and all earlier resident readers have finished.
         HIP_OK(hipEventRecord(a.used,d.stream));
         a.reuse=true;
     }

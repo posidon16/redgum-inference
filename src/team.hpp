@@ -164,6 +164,13 @@ class Team {
         int local=id%7,node=id/7,offset=node*half;
         int lo=count*prefix*boundary[local]/700;
         int stop=count*prefix*boundary[local+1]/700;
+        // Keep the static part of each warmed expert on the same L3
+        // even when the actual route changes the number or order of jobs.
+        if constexpr(half==mid/2 && chunk==16)if(reading){
+            for(int j=0;j<count;j++)
+                work(j,offset+prefix*boundary[local]/700,offset+prefix*boundary[local+1]/700);
+            lo=stop;
+        }
         while(lo<stop){
             int e=lo/prefix,hi=std::min(stop,(e+1)*prefix);
             work(e,offset+lo-e*prefix,offset+hi-e*prefix);
@@ -228,6 +235,7 @@ class Team {
         for(int i=0;i<packet_count;i++){
             Packet q=packets[i];
             auto cut=[&](int t){
+                if constexpr(half==mid/2 && chunk==16)if(reading)return offset+prefix*boundary[t]/700;
                 int part=std::clamp(units*boundary[t]-q.base*700,0,q.units*700);
                 return offset+prefix*part/(q.units*700);
             };
@@ -344,6 +352,70 @@ class Team {
         }
         finished[id].value.store(s,std::memory_order_release);
     }
+    // Predicted pointers and the real job occupy separate storage.
+    // published starts the early reads. release_rows publishes either
+    // the actual inputs or a cancellation once the GPU route is known.
+    Flag release_rows;
+    const u8* predicted[maximum]{};
+    int reading=0;
+
+    void read_gates(int id,u32 generation){
+        const int local=id%7,node=id/7;
+        if(local>=4)return;
+        // A single worker brings both slices into the shared L3 on a
+        // two-worker CCX. The fourth CCX has only one worker.
+        int rows=reading==1?mid/2:mid/2*3/4;
+        int budget=2*1024*1024;
+        for(int j=0;j<reading;j++){
+            for(int part=local;part<7;part+=4){
+                int lo=rows*boundary[part]/700,hi=rows*boundary[part+1]/700;
+                int offset=(node*mid/2+lo)*mx::Active::gate;
+                for(int matrix=0;matrix<2;matrix++){
+                    auto p=predicted[j]+offset+matrix*mx::Active::matrix;
+                    int bytes=std::min(budget,(hi-lo)*mx::Active::gate);
+                    for(int a=0;a<bytes;a+=4096){
+                        if(release_rows.value.load(std::memory_order_acquire)==generation)return;
+                        int end=std::min(a+4096,bytes);
+                        for(int k=a;k<end;k+=64)
+                            (void)*reinterpret_cast<const volatile u8*>(p+k);
+                    }
+                    budget-=bytes;
+                    if(!budget)return;
+                }
+            }
+        }
+    }
+    void await_rows(u32 generation){
+        auto& start=release_rows.value;
+        // Skip the attention wait once the local reads are done. The
+        // optional wake hint starts a short spin before the real release.
+        // If there is no hint, release or cancellation wakes us directly.
+        auto seen=start.load(std::memory_order_acquire);
+        while(seen!=generation){
+            if(seen==(generation|waking)){
+                for(int k=0;k<8192;k++){
+                    if(start.load(std::memory_order_acquire)==generation)return;
+                    _mm_pause();
+                }
+            }
+            start.wait(seen,std::memory_order_acquire);
+            seen=start.load(std::memory_order_acquire);
+        }
+    }
+    void release(){
+        release_rows.value.store(serial,std::memory_order_release);
+        release_rows.value.notify_all();
+    }
+public:
+    void read_ahead(int n,const u8* const* w){
+        require(weighted && workers==14 && n>0 && n<=maximum && serial<waking-1,"expert read job");
+        drain();
+        std::copy_n(w,n,predicted);
+        reading=n;
+        published.store(++serial,std::memory_order_release);
+        published.notify_all();
+    }
+private:
     void loop(int id){
         cpu_set_t mask;CPU_ZERO(&mask);
         // On the EPYC 7642 each group of three physical cores shares
@@ -384,7 +456,12 @@ class Team {
                 if(!(seen&waking))arrival[id].direct++;
                 else if(waited)arrival[id].late++;
                 else arrival[id].active++;
-                process(id,next);
+                if(reading){
+                    read_gates(id,next);
+                    await_rows(next);
+                    if(count)process(id,next);
+                    else finished[id].value.store(next,std::memory_order_release);
+                }else process(id,next);
             }
             waited=false;
             seen=next;
@@ -410,6 +487,13 @@ public:
     }
 #endif
     void arm(){
+        if(reading){
+            if(release_rows.value.load(std::memory_order_relaxed)!=serial){
+                release_rows.value.store(serial|waking,std::memory_order_release);
+                release_rows.value.notify_all();
+            }
+            return;
+        }
         drain();
 #ifdef FLASH_TIMED_WAKE
         if(delay_us){
@@ -434,7 +518,10 @@ public:
     }
     // Waking with sequence zero releases spinners after a GPU-only
     // assignment. Threads already parked can wait for the next arm.
-    void disarm(){published.store(waking,std::memory_order_release);}
+    void disarm(){
+        if(reading)drain();
+        published.store(waking,std::memory_order_release);
+    }
     int exchange_wait(int n){
         require(n>=0 && n<=65536,"verification hint");
         return hint_spins.exchange(n,std::memory_order_relaxed);
@@ -495,7 +582,7 @@ public:
     }
     void submit_rows(int n,const u8* const* w,const u16* const* x,u16* const* out=nullptr,int first=hidden){
         if(n<1 || n>maximum || !x || !w || serial>=waking-1)throw std::runtime_error("grouped job arguments");
-        drain();
+        if(!reading)drain();
 #ifdef FLASH_SPLIT_DOWN
         down_rows=hidden;
 #endif
@@ -524,13 +611,19 @@ public:
             for(auto& ticket:down_ticket)ticket.value.store(0,std::memory_order_relaxed);
         }
 #endif
+        if(reading){release();return;}
         published.store(++serial,std::memory_order_release);
         published.notify_all();
     }
     bool supports_partial()const{return weighted;}
     void gate_done(){for(int i=0;i<workers;i++)wait_for(ready[i],serial);}
     void drain(){
+        if(reading && release_rows.value.load(std::memory_order_relaxed)!=serial){
+            count=0;
+            release();
+        }
         if(serial)for(int i=0;i<workers;i++)wait_for(finished[i],serial);
+        reading=0;
     }
     const u16* y(int i)const{return mapped_rows?targets[i]:destination?destination+i*hidden:output[i].v;}
     const u16* act(int i)const{return inner[i].v;}

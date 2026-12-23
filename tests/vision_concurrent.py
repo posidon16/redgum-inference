@@ -11,7 +11,7 @@ def query(index, barrier):
     data = base64.b64encode(make((640, 480), index)).decode()
     content = [dict(type="image_url", image_url=dict(url="data:image/png;base64,"+data)),
                dict(type="text", text="What is the error code? Respond with just the code including the letter.")]
-    body = dict(model="deepseek-v4.1-flash-1214", temperature=0, max_tokens=12,
+    body = dict(model="deepseek-v4.1-flash-1214", temperature=0, reasoning_effort="none", max_tokens=12,
                 messages=[dict(role="user", content=content)])
     req = urllib.request.Request("http://127.0.0.1:18082/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})

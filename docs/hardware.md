@@ -1,12 +1,12 @@
 # Will Redgum run on my machine?
 
-Redgum v0.3.0 targets one Linux workstation. The most important checks are **CPU numbering, available memory and which SSD holds the model**. Two cards with enough combined VRAM are only part of the requirement.
+We tested Redgum v0.4.0 on a single Linux workstation. The most important checks are **CPU numbering, available memory and which SSD holds the model**. Two cards with enough combined VRAM are only part of the requirement.
 
 | Component | What we tested | What to check on another machine |
 |---|---|---|
 | GPUs | Two 32 GiB AMD Radeon AI PRO R9700s | Both must be visible to HIP as `gfx1201`. The build targets that architecture. Leave both cards idle. |
 | CPU | One AMD EPYC 7642, 48 cores, SMT on, 96 logical CPUs | The worker targets Zen 2 and pins work to specific CPU IDs. Check the layout below. |
-| Host memory | 256 GB installed | The v0.2.0 service peaked at 233.43 GiB during the mixed runs. The worker checks memory and swap growth while loading. |
+| Host memory | 256 GB installed | Peak sampled service memory was 231.79 GiB in the v0.4.0 tests. The worker checks memory and swap growth while loading. |
 | Storage | 1 TB NVMe with a readable temperature sensor | Use a local filesystem with sparse files, memory mapping, hard links and direct I/O. Keep the repository and model there. |
 | OS | Ubuntu 24.04.5 LTS, x86-64 | The worker uses Linux affinity, memory policy, direct I/O and AMD device interfaces. |
 
@@ -65,17 +65,23 @@ The model and draft cache use `O_DIRECT`. Reserve at least 7 GiB for the cache u
 
 Multiple editors can submit work to the same adapter. [The adapter](../server/adapter.py) admits four simultaneous POSTs across the supported APIs, including token counting. Additional requests get HTTP 429. Clients should back off and retry. There is no guarantee of first-in, first-out scheduling.
 
-The [worker frontend](../server/serve.py) defaults to serial generation. To enable concurrent generation in v0.3.0, use the same native model and tokenizer environment as the README and start the worker with
+The [worker frontend](../server/serve.py) defaults to serial generation. To enable concurrent generation, use the same native model and tokenizer environment as the README and start the worker with
 
 ```sh
 REDGUM_CONCURRENT=1 scripts/serve.sh worker
 ```
+
+The [v0.4.0 benchmarks](concurrency.md#v040-results) also set `REDGUM_ADAPTIVE=1`. This lets the scheduler adjust the time it spends generating replies between chunks of a large incoming prompt. For normal use, leave `REDGUM_PROFILE_TIME` unset.
 
 The scheduler admits up to four clients, each with its own token history, attention state and generator. A single request can use 262,144 positions. Prompt and maximum output count towards the reservation. The default pool can hold four reservations of 65,536 positions, two of 131,072 or a mixture that fits. Set realistic output limits. Large limits can cause another request to wait even if the output turns out to be short. Allocations are contiguous with 128-position alignment, so fragmentation can also cause a wait.
 
 To test a larger aggregate pool on the native profile, set both `REDGUM_CONCURRENT=1` and `REDGUM_DOUBLE_HISTORY=1` when starting the worker. This adds 800 MiB per GPU and moves 64 experts into host RAM, about 1.09 GiB across both ranks. It retains the same maximum per request. Check host and device memory before trying it. The default pool leaves more headroom.
 
 See [concurrent benchmarks and limitations](concurrency.md), [the original admission checks](../tests/test_concurrency.py) and [scheduler tests](../tests/test_streams.py). The README reports single and concurrent results separately.
+
+## Upgrading the native profile
+
+The checkpoint format and model ID are unchanged from v0.2.0 and v0.3.0. Rebuild from the new source and restart both the worker and adapter. Keep the existing `REDGUM_DIR`, `REDGUM_MODEL`, tokenizer, draft and optional vision settings. See [the upgrade steps](../README.md#upgrading-from-v020-or-v030) for the new chat defaults and [generation controls](clients.md#generation-controls-in-v040) for per-request overrides.
 
 ## Further checks
 

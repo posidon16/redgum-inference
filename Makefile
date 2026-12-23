@@ -60,3 +60,9 @@ $(BIN)/native_head: tests/native_head.cpp $(OBJECTS) $(HEADERS) Makefile | $(BIN
 
 $(BIN)/native_draft: tests/native_draft.hip $(HEADERS) $(wildcard src/*.hip) $(BIN)/prefill.o $(BIN)/upload.o Makefile | $(BIN)
 	$(HIP) $(HIPFLAGS) -ffp-contract=off $(COMMON) --no-offload-compress -DFLASH_PACK_SCALES=1 -Isrc $< $(BIN)/prefill.o $(BIN)/upload.o -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
+
+$(BIN)/native_attention: tests/native_attention.hip $(HEADERS) $(wildcard src/*.hip) $(BIN)/prefill.o $(BIN)/upload.o Makefile | $(BIN)
+	$(HIP) $(HIPFLAGS) -ffp-contract=off $(COMMON) --no-offload-compress -DFLASH_PACK_SCALES=1 -Isrc $< $(BIN)/prefill.o $(BIN)/upload.o -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@
+
+$(BIN)/native_spark: tests/native_spark.hip $(HEADERS) $(wildcard src/*.hip) $(BIN)/prefill.o $(BIN)/upload.o Makefile | $(BIN)
+	$(HIP) $(HIPFLAGS) -ffp-contract=off $(COMMON) --no-offload-compress -DFLASH_PACK_SCALES=1 -Isrc $< $(BIN)/prefill.o $(BIN)/upload.o -L$(SDK)/lib -Wl,-rpath,$(SDK)/lib -lamdhip64 -o $@

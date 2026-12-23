@@ -16,19 +16,29 @@
 #include "../tests/adaptive.hpp"
 #include "../tests/attention_speed.hpp"
 #include "../tests/graph_probe.hpp"
+#include "nucleus.hpp"
 #include <random>
 #include <iostream>
 using namespace flash;
 using Clock=std::chrono::steady_clock;
 int sample_logits(const float* left,const float* right,int best,float temp,float top_p,std::mt19937_64& rng){
     if(temp==0)return best;
+    const double draw=std::generate_canonical<double,53>(rng);
+    int token=top_p==1?sampled::locate(left,right,best,temp,draw)
+                      :sampled::nucleus(left,right,best,temp,top_p,draw);
+    if(token>=0)return token;
     constexpr int n=129280;
     auto value=[&](int i){return i<64640?left[i]:right[i-64640];};
     double high=value(best);
-    std::vector<double> p(n);
+    static thread_local std::vector<double> p(n);
     double z=0;
     for(int i=0;i<n;i++)z+=(p[i]=std::exp((value(i)-high)/temp));
-    std::vector<int> ids(n);
+    if(top_p==1){
+        double u=draw*z;
+        for(int i=0;i<n;i++)if((u-=p[i])<0)return i;
+        return n-1;
+    }
+    static thread_local std::vector<int> ids(n);
     std::iota(ids.begin(),ids.end(),0);
     int end=n;
     if(top_p<1){
@@ -42,7 +52,7 @@ int sample_logits(const float* left,const float* right,int best,float temp,float
         }
         z=sum;
     }
-    double u=std::generate_canonical<double,53>(rng)*z;
+    double u=draw*z;
     for(int i=0;i<end;i++)if((u-=p[ids[i]])<0)return ids[i];
     return ids[end-1];
 }
@@ -194,6 +204,10 @@ int main(int argc,char** argv)try{
             if(auto prices=std::getenv("DS_DRAFT_COSTS")){
                 require(std::getenv("DS_SPARK_WALK") && gap>0,"draft costs need a stopping walk");
                 verifier->policy.configure(prices);
+                if(auto sampled=std::getenv("DS_SAMPLED_DRAFT_COSTS")){
+                    verifier->sampled_policy.configure(sampled);
+                    printf("sampled draft costs=%s\n",sampled);
+                }
                 printf("draft costs=%s\n",prices);
             }
             if(auto w=std::getenv("DS_SPARK_WALK")){
@@ -596,6 +610,9 @@ int main(int argc,char** argv)try{
     // A command runs one bounded prefill slice or one verified draft
     // group. The original synchronous protocol remains available.
     auto single_prefix=std::move(prefix);
+    const bool sampled_spec=verifier && verifier->head &&
+        (!std::getenv("REDGUM_SAMPLED_SPEC") || enabled_option("REDGUM_SAMPLED_SPEC"));
+    const bool paired_drafts=streams && spark::paired_drafts_enabled();
     while(std::getline(std::cin,line)){
         if(line=="quality" && std::getenv("DS_EXTRA_CHECKS") && !after_suite){
             source.transfers->commit();
@@ -632,14 +649,25 @@ int main(int argc,char** argv)try{
                 // A longer popularity window reduces placement churn.
                 stagger=1;first=6;second=9;packed.decay=.995f;
             }
+            bool paired=paired_drafts && count==2 && budget==2;
             if(in>>stagger){
+                paired=false;
                 require(bool(in>>first>>second>>limit>>packed.decay>>packed.min_gain) &&
                         (stagger==0 || stagger==1) && packed.decay>=.9f && packed.decay<1.f &&
                         packed.min_gain>=0 && packed.min_gain<=100,"group placement policy");
             }
+            if(paired && !sampled_spec){
+                for(int i=0;i<count;i++){
+                    require(ids[i]>=0 && ids[i]<4,"invalid paired slot");
+                    if(streams->jobs[ids[i]].temp)paired=false;
+                }
+            }
+            if(paired){
+                budget=6;first=5;second=8;packed.decay=.995f;
+            }
             verifier->tune_batch(stagger,first,second,limit);
             source.heat.configure(packed);
-            streams->step(source,std::span(ids,count),budget,sample_logits);
+            streams->step(source,std::span(ids,count),budget,sample_logits,paired);
             source.heat.configure(normal);
             for(int i=0;i<count;i++){
                 int id=ids[i];
@@ -739,10 +767,17 @@ int main(int argc,char** argv)try{
             auto ids=std::span<const int>(job.ids).first(n);
             int start=int(run.tokens.size());
             if(start<n){
+                auto alone=[&]{
+                    return !streams || std::none_of(std::begin(streams->jobs),std::end(streams->jobs),
+                               [&](auto& peer){return peer.active && &peer!=&job;});
+                };
                 if(images.end>start){
                     require(!(start&1),"partial vision history");
                     best=batch.forward(ids,grouped,start,prefix,&images,n<job.length());
-                }else if(prefix && n-start<=150 && n==job.length()){
+                }else if(prefix && n==job.length() &&
+                         (n-start<=150 || (!start && known && n<256))){
+                    // Fresh prompts below the batched prefill minimum can
+                    // also use known rows. Keep the cached suffix cutoff.
                     auto rows=std::span<const int>(ids).subspan(start);
 #ifdef FLASH_CLAMP
                     place_producers(true);
@@ -750,12 +785,16 @@ int main(int argc,char** argv)try{
                     bool boost=reused>0 && prompt_team[0];
                     if(boost)switch_team();
                     source.layer_moves=layer_moves;
-                    const bool share=known && boost && reuse && carry && temp==0 && rows.size()>=7;
+                    // A new solo prompt can use spare expert slots across
+                    // its own slices. Start empty even after a short turn.
+                    const bool fresh=!start && !reused && prompt_team[0] && alone();
+                    const bool share=known && reuse && rows.size()>=7 &&
+                                     (fresh || (boost && carry && temp==0));
                     if(share){
                         require(!source.transfers->cache && !known->borrowed,"append scratch already in use");
                         bool lend=allow_lending && AssistStore::fits(n,max_tokens,prefix->protects_history());
                         bridge=lend && reuse->extended();
-                        if(bridge && previous)reuse->resume(&source.heat);
+                        if(bridge && previous && !fresh)reuse->resume(&source.heat);
                         else reuse->reset(lend?&source.heat:nullptr);
                         known->borrowed=reuse.get();
                     }
@@ -763,6 +802,9 @@ int main(int argc,char** argv)try{
                         // Keep both groups occupied when closing a short turn.
                         int n=std::min<int>(12,rows.size());
                         if(rows.size()>=14 && rows.size()<=24)n=int(rows.size()/2);
+                        // Check the memory margin and stop flag before
+                        // crossing the next 128-token boundary.
+                        if(run.tokens.size()/128!=(run.tokens.size()+n)/128)source.guard.check();
                         best=known->append(source,rows.first(n),n==int(rows.size()));
                         rows=rows.subspan(n);
                     }
@@ -781,9 +823,7 @@ int main(int argc,char** argv)try{
                 }else if(n>=256){
                     if(start&1){run.step(ids[start],source,false);start++;}
                     std::span<const int> next;
-                    if(streams && job.length()-n>150 && chunk==batch.capacity &&
-                       std::none_of(std::begin(streams->jobs),std::end(streams->jobs),
-                                    [&](auto& peer){return peer.active && &peer!=&job;}))
+                    if(streams && job.length()-n>150 && chunk==batch.capacity && alone())
                         next=job.ids;
                     best=batch.forward(ids,grouped,start,prefix,nullptr,n<job.length(),next);
                 }else for(int i=start;i<n;i++){
@@ -804,17 +844,23 @@ int main(int argc,char** argv)try{
             first=Clock::now();
         }
         int n=job.length();
-        decode_mode(temp==0,allow_lending && AssistStore::fits(n,max_tokens,prefix && prefix->protects_history()),bridge);
+        const bool speculate=temp==0 || sampled_spec;
+        decode_mode(speculate,allow_lending && AssistStore::fits(n,max_tokens,prefix && prefix->protects_history()),bridge);
         if(streams)fprintf(out,"tokens %d",slot);
         for(;;){
+            bool verified=false;
             if(emitted){
-                if(proposals.queued() || (verifier && temp==0 &&
-                   verifier->attempt(proposals,run,source,job.last,max_tokens-emitted))){
+                auto draw=[&](const float* left,const float* right,int peak){
+                    return sample_logits(left,right,peak,temp,p,rng);
+                };
+                if(proposals.queued() || (verifier && speculate &&
+                   verifier->attempt(proposals,run,source,job.last,max_tokens-emitted,{temp,p,rng},draw))){
                     best=proposals.pop();
+                    verified=true;
                 }else best=run.step(job.last,source,true);
                 if(emitted%128==0)source.guard.check();
             }
-            job.last=sample_logits(run.c[0]->logits,run.c[1]->logits,best,temp,p,rng);
+            job.last=verified?best:sample_logits(run.c[0]->logits,run.c[1]->logits,best,temp,p,rng);
             emitted++;
             if(streams){
                 fprintf(out," %d",job.last);

@@ -31,7 +31,7 @@ template<int K,int N,int M,bool packed=mx::packed,int gate_count=gate_rows> __de
             int offset_bytes=K==D ? (m%gate_count)*Layout::gate+(m/gate_count)*Layout::matrix
                                   : m*Layout::down;
             auto p=w+offset_bytes+(b/32)*Layout::tile;
-            if constexpr(packed && N<=2 && M==4){
+            if constexpr(packed && ((N<=2 && M==4) || (K==F && N==1 && M==8))){
                 if(n==32){
                     // A scale is shared across 32 MXFP4 weights. Generate two
                     // lookup tables for the high and next byte of each FP32 value.
@@ -197,10 +197,10 @@ template<bool down,int N> __device__ __forceinline__ void apply_rows(const Group
 static_assert(F%(expert_waves*gate_rows)==0 && D%(expert_waves*down_rows)==0);
 template<bool down,int max_group> __global__ void reuse(Group g,const float* table){
     if constexpr(max_group>=3)if(g.loc[blockIdx.y]>=4096){apply_rows<down,3>(g,table);return;}
-    if(g.loc[blockIdx.y]>=64)apply_rows<down,2>(g,table);
-    else apply_rows<down,1>(g,table);
+    if constexpr(max_group>=2)if(g.loc[blockIdx.y]>=64){apply_rows<down,2>(g,table);return;}
+    apply_rows<down,1>(g,table);
 }
-void repeated(const Group& src,const float* table,int max_rows,Stream s){
+void repeated(const Group& src,const float* table,int max_rows,Stream s,hipEvent_t down_ready){
     if(!src.count)return;
     Group g{};g.state=src.state;
     int n[36]{};
@@ -210,12 +210,17 @@ void repeated(const Group& src,const float* table,int max_rows,Stream s){
         if(j==g.count)g.weights[g.count++]=src.weights[i];
         g.loc[j]|=(src.loc[i]+1)<<(6*n[j]++);
     }
-    if(max_rows==2){
-        reuse<false,2><<<dim3(F/(expert_waves*gate_rows),g.count),32*expert_waves,0,s>>>(g,table);
-        reuse<true,2><<<dim3(D/(expert_waves*down_rows),g.count),32*expert_waves,0,s>>>(g,table);
-    }else{
-        reuse<false,3><<<dim3(F/(expert_waves*gate_rows),g.count),32*expert_waves,0,s>>>(g,table);
-        reuse<true,3><<<dim3(D/(expert_waves*down_rows),g.count),32*expert_waves,0,s>>>(g,table);
-    }
+    // Retain the grouping order but avoid reserving registers for
+    // three positions when every expert serves only one or two.
+    int largest=1;
+    for(int j=0;j<g.count;j++)if(n[j]>largest)largest=n[j];
+    auto launch=[&]<int limit>(){
+        reuse<false,limit><<<dim3(F/(expert_waves*gate_rows),g.count),32*expert_waves,0,s>>>(g,table);
+        if(down_ready)GPU(hipStreamWaitEvent(s,down_ready,0));
+        reuse<true,limit><<<dim3(D/(expert_waves*down_rows),g.count),32*expert_waves,0,s>>>(g,table);
+    };
+    if(largest==1)launch.template operator()<1>();
+    else if(largest==2)launch.template operator()<2>();
+    else launch.template operator()<3>();
 }
 }
