@@ -6,7 +6,11 @@ All 15,360 routed experts keep their **MXFP4** weights and scales. The dense pro
 
 The main checkpoint takes **473.63 GiB** on disk, down from 641.87 GiB in v0.1.0. The two GPUs share the work with the CPU. Redgum keeps frequently used experts in the GPUs’ **64 GiB of combined VRAM**, holds the remaining experts in system RAM and reads rows from the **195.32 GiB** Engram table on NVMe as needed.
 
-**New in v0.4.0** · DSpark now speeds up sampled replies. Chat defaults to temperature 1.0, top-p 1.0 and medium thinking. You can [change these settings per request](docs/clients.md#generation-controls-in-v040) or [keep greedy replies with thinking off](#upgrading-from-v020-or-v030).
+**New in v0.4.0** · DSpark now speeds up sampled replies.
+
+> **Upgrading from v0.3.0** · If your client leaves these settings unset, chat now uses **temperature 1.0 and medium thinking**. In v0.3.0 it used temperature 0 with thinking off. Top-p stays at 1.0 and concurrent generation remains opt-in.
+>
+> You can [keep the v0.3.0 chat defaults](#upgrading-from-v020-or-v030) or [override them per request](docs/clients.md#generation-controls-in-v040). Setting temperature to 0 alone leaves thinking enabled.
 
 ### Reference system
 
