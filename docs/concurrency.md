@@ -1,6 +1,69 @@
-# Concurrent inference in Redgum v0.3.0
+# Concurrent inference in Redgum
 
-Redgum v0.3.0 can generate up to four independent replies from one loaded model. Set `REDGUM_CONCURRENT=1` when [starting the worker](hardware.md#concurrency). Serial generation remains the default. The [single-user checks](#single-user-release-check) compare this release with v0.2.0 (`3314648`).
+One loaded model can handle up to four independent replies. [Enable concurrency](hardware.md#concurrency) on the worker. Serial generation remains the default. Each client has its own attention history, sampling state and prefix cache. Requests reserve space for the prompt and the maximum output in the same 256K pool, so a large request can make others wait.
+
+## v0.4.0 results
+
+We ran the native profile on an EPYC 7642 with 28 CPU workers, 2,384 permanent GPU expert slots and two 32 GiB R9700s. Each cell shows **combined generated tokens/s (mean per client)**. We measure only the interval when every client is generating, from the last client’s first token to the first client’s last token. Rates include reasoning.
+
+### Thinking off
+
+| Temperature | 1 client | 2 clients | 3 clients | 4 clients |
+|---:|---:|---:|---:|---:|
+| 0.0 | 58.11 (58.11) | 66.39 (33.19) | 61.77 (20.59) | 73.13 (18.28) |
+| 0.2 | 58.55 (58.55) | 65.23 (32.61) | 60.98 (20.33) | 72.24 (18.06) |
+| 0.5 | 58.82 (58.82) | 64.67 (32.33) | 62.24 (20.75) | 73.29 (18.32) |
+| 0.7 | 58.82 (58.82) | 64.47 (32.23) | 61.48 (20.49) | 72.64 (18.16) |
+| 1.0 | 58.42 (58.42) | 62.14 (31.07) | 60.03 (20.01) | 71.59 (17.90) |
+
+### Medium thinking
+
+| Temperature | 1 client | 2 clients | 3 clients | 4 clients |
+|---:|---:|---:|---:|---:|
+| 0.0 | 59.04 (59.04) | 66.66 (33.33) | 62.09 (20.70) | 73.85 (18.46) |
+| 0.2 | 62.76 (62.76) | 65.96 (32.98) | 63.95 (21.32) | 74.54 (18.64) |
+| 0.5 | 60.82 (60.82) | 65.23 (32.61) | 62.33 (20.78) | 73.50 (18.37) |
+| 0.7 | 62.00 (62.00) | 63.48 (31.74) | 62.53 (20.84) | 74.59 (18.65) |
+| 1.0 | 60.58 (60.58) | 64.94 (32.47) | 64.30 (21.43) | 76.22 (19.05) |
+
+One client means all four tasks ran separately. Two clients ran TypeScript and fiction together. The third added SQL and the fourth added a science explanation. The workload changes with client count, which is one reason aggregate speed can fall when adding a client.
+
+At temperature 1.0 with medium thinking, all of these 512-token requests ran out of space during reasoning. Their median waits for the first streamed text were 1.35, 2.05, 2.54 and 3.25 seconds at one through four clients. Four active users each received 19.02–19.08 tokens/s. The service used 27.62 logical cores on average during those four-client runs.
+
+### Complete answers
+
+A second test allowed 2,048 tokens per request at temperature 1.0 with medium thinking. It used the [three short prompts](../tests/bench_answers.py) plus this fourth prompt.
+
+> Write a single PostgreSQL query to list the top three products per category by revenue from sales(category, product_id, amount). Resolve ties by product_id. SQL only.
+
+| Clients | Combined tokens/s | Mean per client | Median first streamed text | Median first visible answer | Answers returned |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 69.22 | 69.22 | 1.10 s | 6.79 s | 8/8 |
+| 4 | 69.41 | 17.35 | 2.36 s | 21.35 s | 8/8 |
+
+The one-client results here use one seed per task and two runs. The [three-seed study](sampled-reasoning.md#single-user-results) measures the same four tasks separately. Clients that hide reasoning will see a longer delay before any text appears.
+
+### Test method
+
+We compared the initial v0.4.0 implementation `dd270b2` with `471f9a1`, then ran the comparison in reverse order. The optimized build was faster at all 40 combinations and on both complete-answer checks in both orders. Each build returned 276 replies in total. We checked reasoning and answer hashes, lengths and stop reasons against the other build and against isolated replies at the same settings. All matched. With four users and thinking off, median first text was 22 ms slower at temperature 0.2 and 18 ms slower at 0.5. Both differences changed sign between runs.
+
+To use these settings on a local benchmark worker, start it with the regular model and tokenizer environment and the following options. Leave timing instrumentation off when serving clients.
+
+```sh
+REDGUM_CONCURRENT=1 REDGUM_ADAPTIVE=1 REDGUM_PROFILE_TIME=1 scripts/serve.sh worker
+```
+
+1. Use the first four [input messages](../tests/concurrent_cases.json) in file order. Set `stream=true`, request usage, disable prompt reuse with `cache_prompt=false` and use top-p 1.0. Use `reasoning_effort="none"` with `chat_template_kwargs.enable_thinking=false` for the first table. For the second, use `reasoning_effort="medium"` and change the fixture’s explicit `enable_thinking` to `true`.
+2. For each temperature and effort, use 512 output tokens and seeds 17531 through 17534 by task. Run all four individually, then submit the first two, first three and all four together. Use a barrier to start each group. For the complete answers use seeds 8500 through 8503 and run the tasks separately and in a group of four.
+3. Record reasoning and visible text separately. Use the worker’s `local_token_groups` timestamps and the [common interval calculation](../tests/bench_concurrent.py) to count tokens per group. Sum the token counts and divide by the sum of the intervals across runs. The greedy runner below uses only the first task for its one-client result.
+
+### How requests share the worker
+
+With two active requests, [DSpark](../src/spark.hpp) can propose tokens for both in a single pass. [The verifier](../src/sequences.hpp) reserves an input row for each client and can use up to four more rows for guesses. It checks and commits each history independently. With three or four clients the default scheduler batches one known input row per request. Set `REDGUM_PAIRED_DRAFT=0` to disable the paired path. An explicit nonzero `REDGUM_BATCH_ROWS` also selects the earlier scheduling policy.
+
+## Earlier v0.3.0 results
+
+The rest of this page records the original concurrency experiments and the [single-user comparison with v0.2.0](#single-user-release-check). The launch settings and scheduling policies in these historical tests describe the indicated revisions.
 
 The host has a 48-core EPYC 7642 with DDR4-2400 and two 32 GiB Radeon AI PRO R9700 cards. The model keeps its native weight precision and full expert routing. The key hardware constraints are GPU memory capacity and the bandwidth available to read experts that reside in host RAM. The figures below are measurements for this machine and workload. They do not establish a hard maximum.
 

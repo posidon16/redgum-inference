@@ -25,11 +25,30 @@ The server uses **temperature 1.0, top_p 1.0 and medium thinking** when the clie
 
 Redgum also accepts `thinking.type` set to `enabled` for Messages. The local model uses an effort level. Anthropic-specific thinking token budgets do not set a separate limit and local blocks have an empty signature. Include the returned assistant history when sending a tool result. The adapter keeps reasoning separate from visible text and parses tool calls only in the visible output.
 
-The pinned DeepSeek template maps `minimal` and `low` to 50, `medium`, `high` and `xhigh` to 75, and `max` to 100. These are effort levels, not token counts. Chat Completions accepts an integer from 1 through 100 for finer control, subject to client validation. The template options `chat_template_kwargs.enable_thinking`, `thinking` and `thinking_mode` remain available. A disabled mode or an explicit `none` turns thinking off.
+The pinned DeepSeek template maps `minimal` and `low` to 50, `medium`, `high` and `xhigh` to 75, and `max` to 100. These are effort levels, not token counts. Chat Completions accepts an integer from 1 through 100 for finer control, subject to client validation. The template options `chat_template_kwargs.enable_thinking`, `thinking` and `thinking_mode` remain available. Set `reasoning_effort` to `none` to turn thinking off. When switching modes, remove conflicting template options from the request.
+
+### Choosing the output limit
 
 **Output limits include reasoning.** A low limit can end a request before the first visible word. Allow space for both phases, or disable thinking for short deterministic answers. The adapter and direct worker chat both allow up to 8,192 output tokens when the client omits a limit. The 256K context pool includes input and reserved output. The private raw completions endpoint takes a preformatted prompt, adds no chat template and retains its 128-token default.
 
-To change process defaults, set the following in the environment of both the adapter and the worker before launching them. This example restores greedy chat without thinking.
+For example, a Chat Completions client can ask for medium thinking and leave space for the final answer with this request.
+
+```json
+{
+  "model": "deepseek-v4.1-flash-1214",
+  "messages": [{"role": "user", "content": "Explain the difference between a stack and a queue."}],
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "reasoning_effort": "medium",
+  "max_tokens": 2048
+}
+```
+
+If you get reasoning but no answer or tool call, check `finish_reason`. A value of `length` means generation hit the output limit. Increase `max_tokens` or choose `"reasoning_effort": "none"` for a short response.
+
+### Restoring greedy chat
+
+To restore greedy chat without thinking, set both variables in the environments of the adapter and worker before launching them.
 
 ```bash
 export REDGUM_TEMPERATURE=0
