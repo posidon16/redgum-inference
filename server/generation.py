@@ -26,6 +26,21 @@ DEFAULT_EFFORT = default_effort()
 DEFAULT_TEMPERATURE = temperature(float(os.environ.get("REDGUM_TEMPERATURE", "1.0")))
 
 
+def request_options(body):
+    """Treat null like omission only on optional generation controls."""
+    optional = ("seed", "top_p", "n", "stream_options", "max_tokens", "max_completion_tokens")
+    cleaned = {k: v for k, v in body.items() if v is not None or k not in optional}
+    limits = [cleaned[k] for k in ("max_tokens", "max_completion_tokens") if k in cleaned]
+    if any(type(x) is not int or x <= 0 for x in limits) or len(set(limits)) > 1:
+        raise ValueError("Expected one positive output limit")
+    if "n" in cleaned and (type(cleaned["n"]) is not int or cleaned["n"] != 1):
+        raise ValueError("Only one completion per request is supported")
+    options = cleaned.get("stream_options", {})
+    if not isinstance(options, dict) or type(options.get("include_usage", False)) is not bool:
+        raise ValueError("Invalid stream options")
+    return cleaned
+
+
 def request_temperature(body):
     value = body.get("temperature")
     return DEFAULT_TEMPERATURE if value is None else temperature(value)

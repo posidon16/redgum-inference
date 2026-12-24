@@ -46,6 +46,7 @@ RENDER=Renderer(FMT,FOLDER)
 
 def prepare(body):
     if not isinstance(body,dict) or body.get("model")!=serve.NAME:raise ValueError("Unknown model")
+    body=generation.request_options(body)
     messages=body.get('messages')
     if not isinstance(messages,list) or not messages:raise ValueError("Messages required")
     tools=body.get('tools') or []

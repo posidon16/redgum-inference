@@ -33,6 +33,24 @@ class Images(unittest.TestCase):
         for shape in [(1,16384), (16384,1), (1,1), (1920,1080), (4096,4096)]:
             self.assertLessEqual(vi.cost(*vi.grid(*shape)), 1024)
 
+    def test_exif_rotates_pixels_and_budget(self):
+        from PIL import ImageOps
+        image = Image.new("RGB", (640, 480), "red")
+        image.paste("blue", (0, 0, 200, 240))
+        orientation = Image.Exif()
+        orientation[274] = 6
+        src = BytesIO()
+        image.save(src, "JPEG", exif=orientation)
+        with Image.open(BytesIO(src.getvalue())) as original:
+            target = BytesIO()
+            ImageOps.exif_transpose(original).save(target, "PNG")
+        raw = src.getvalue()
+        patches = vi.decode(raw, "JPEG")
+        self.assertEqual((patches.h, patches.w), vi.grid(480, 640))
+        self.assertEqual(patches.digest, vi.decode(target.getvalue(), "PNG").digest)
+        url = "data:image/jpeg;base64,"+base64.b64encode(raw).decode()
+        self.assertEqual(vi.prompt_length([vi.IMAGE], [url]), vi.cost(patches.h, patches.w))
+
     def test_cache_and_accounting(self):
         a, b = uri("red"), uri("blue")
         self.assertIs(vi.CACHE.get(a), vi.CACHE.get(a))

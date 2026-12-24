@@ -29,10 +29,10 @@ class Formatter:
         check(isinstance(d,dict),'Body must be a JSON object')
         check(type(d.get('cache_prompt',True)) is bool,'Expected boolean cache_prompt')
         check(d.get('model',NAME)==NAME,'Unknown model')
-        check(d.get('n',1)==1 and not d.get('tools') and not d.get('logprobs'),'Only one text completion per request is supported')
+        d=generation.request_options(d)
+        check(not d.get('tools') and not d.get('logprobs'),'Only text completions are supported')
         check(not d.get('stop'),'Custom stop strings are unsupported')
         check(type(d.get('stream',False)) is bool,'Invalid stream value')
-        check(isinstance(d.get('stream_options',{}),dict),'Invalid stream options')
         thinking=False
         if chat:
             messages=d.get('messages')
@@ -88,6 +88,9 @@ class Worker:
                 print('Worker memory policy interleave 0-3, expert pools in pairs',flush=True)
             self.proc=subprocess.Popen([*prefix,str(ROOT/'build/bin/worker'),str(model),str(wr),str(workers),str(slots)],
                 stdin=subprocess.PIPE,text=True,pass_fds=(wr,),cwd=ROOT)
+        except BaseException:
+            self.reader.close()
+            raise
         finally:os.close(wr)
         if self.reader.readline()!='ready\n':
             self.close()
@@ -184,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
                 ids,images=vision_input.expand(request[0],d["redgum_images"])
                 check(len(ids)+request[1]<=MAX_CTX,"Image spans exceed the context limit")
                 request=(ids,*request[1:])
-            elif self.server.worker.vision:
+            else:
                 check(vision_input.IMAGE not in request[0],"Unbound image placeholder")
         except (ValueError,TypeError,TemplateError,OverflowError,RecursionError) as e:
             return self.respond({'error':{'message':str(e),'type':'invalid_request_error'}},400)
@@ -252,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
                 usage['prompt_tokens_details']={'cached_tokens':timing['cache_n']}
             if stream:
                 send(dict(info,choices=[choice(end=reason)]))
-                if d.get('stream_options',{}).get('include_usage'):send(dict(info,usage=usage,timings=timing,choices=[]))
+                if (d.get('stream_options') or {}).get('include_usage'):send(dict(info,usage=usage,timings=timing,choices=[]))
                 self.wfile.write(b'data: [DONE]\n\n')
                 self.wfile.flush()
             else:
