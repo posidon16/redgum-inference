@@ -21,13 +21,16 @@ def tools():
                         required=["job_id"]))) for i in range(85)]
 
 
-def request(url, identity, messages, tag, word, barrier):
-    body = dict(model=MODEL, messages=messages, tools=tools(), temperature=0, reasoning_effort="none", max_tokens=32,
+def request(url, identity, messages, tag, word, barrier, *, limit=32, seed=None):
+    body = dict(model=MODEL, messages=messages, tools=tools(), temperature=0, reasoning_effort="none", max_tokens=limit,
                 stream=True, stream_options=dict(include_usage=True))
+    if seed is not None:
+        body["seed"] = seed
     req = urllib.request.Request(url+"/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     conn = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    barrier.wait(timeout=10)
+    if barrier is not None:
+        barrier.wait(timeout=10)
     start = time.monotonic()
     first = usage = reason = None
     answer = ""
@@ -51,7 +54,7 @@ def request(url, identity, messages, tag, word, barrier):
             raise RuntimeError("truncated response")
     if not usage or first is None:
         raise RuntimeError("missing timing or usage")
-    return dict(client=identity, tag=tag, expected=word, result=answer, match=answer.strip()==word,
+    return dict(submitted=start, first=first, client=identity, tag=tag, expected=word, result=answer, match=answer.strip()==word,
                 reason=reason, ttft=first-start, wall=time.monotonic()-start, prompt=usage["prompt_tokens"],
                 cache=usage.get("prompt_tokens_details", {}).get("cached_tokens", 0))
 
