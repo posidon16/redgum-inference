@@ -19,6 +19,40 @@ def request(**options):
 
 
 class RequestControls(unittest.TestCase):
+    def test_listener_waits_for_ready_worker(self):
+        events = []
+        class Server:
+            def __init__(self, *args, bind_and_activate=True):
+                self.server_port = 18081
+                if bind_and_activate:
+                    self.server_bind()
+                    self.server_activate()
+
+            def server_bind(self):
+                events.append("bind")
+
+            def server_activate(self):
+                events.append("listen")
+
+            def serve_forever(self):
+                events.append("serve")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                events.append("closed")
+
+        def worker(*args):
+            events.append("load")
+            return SimpleNamespace(close=lambda: events.append("stop"))
+
+        args = SimpleNamespace(port=18081, folder=None, model=None, workers=28, slots=2384, check=False)
+        with patch.object(serve, "ThreadingHTTPServer", Server), patch.object(serve, "Formatter"), \
+                patch.object(serve, "Worker", worker), patch("builtins.print"):
+            serve.serve(args)
+        self.assertEqual(events, ["bind", "load", "listen", "serve", "stop", "closed"])
+
     def test_optional_nulls(self):
         for path in (api.CHAT, api.RESPONSES, api.MESSAGES):
             kw = dict(temperature=None, top_p=None, seed=None)

@@ -269,11 +269,15 @@ class Handler(BaseHTTPRequestHandler):
             else:self.respond(error,503)
 
 def serve(args):
-    with ThreadingHTTPServer(('127.0.0.1',args.port),Handler) as http:
+    # Reserve the port before loading weights. Accept health probes only
+    # after startup, so timed-out probes cannot occupy the listen queue.
+    with ThreadingHTTPServer(('127.0.0.1',args.port),Handler,bind_and_activate=False) as http:
+        http.server_bind()
         http.created=int(time.time())
         http.fmt=Formatter(args.folder)
         http.worker=Worker(args.model,args.workers,args.slots)
         try:
+            http.server_activate()
             print('HTTP ready',http.server_port,flush=True)
             if args.check:
                 from smoke import smoke
