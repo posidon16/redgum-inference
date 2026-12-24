@@ -207,7 +207,7 @@ public:
                     require(used+cap<6,"draft row budget");
                     using Mode=ServiceBlock::DraftMode;
                     auto mode=paired?(j.temp?Mode::paired_sampled:Mode::paired_greedy):Mode::ordinary;
-                    n+=verifier.draft(q,run,source,j.last,ids+used,cap,nullptr,mode);
+                    n+=verifier.draft(q,run,source,j.last,ids+used,cap,nullptr,mode).count;
                 }
             }
             run.tokens.insert(run.tokens.end(),ids+used,ids+used+n);

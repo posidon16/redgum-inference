@@ -10,6 +10,7 @@ class SampledBudgetTest(unittest.TestCase):
     def test_conditional_width(self):
         source = r"""
 #include "draft_guide.hpp"
+#include "sampled_draft.hpp"
 #include <cassert>
 #include <limits>
 #include <vector>
@@ -42,7 +43,9 @@ int main(){
         auto prior=generator;
         auto eligible=std::span<const int>(ids).first(cap);
         auto rows=std::span<const float>(data).first(cap*stride);
-        auto chosen=guide.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab);
+        auto width=guide.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab);
+        assert(width.guided && &width.costs(off,policy)==&policy);
+        auto chosen=width.count;
         // Sum reach probabilities from scratch for every candidate length.
         int best=0;
         double reward=-1.e6;
@@ -61,22 +64,40 @@ int main(){
         }
         assert(chosen==best && chosen>=1 && chosen<=cap);
         ++total[chosen];
-        assert(guide.width(off,cap,gap.data(),1.5f,eligible,rows,stride,vocab)==cap);
-        assert(guide.width(policy,0,gap.data(),1.5f,eligible,rows,stride,vocab)==0);
-        assert(guide.width(policy,cap,gap.data(),1.5f,eligible,rows.first(stride-1),stride,vocab)==cap);
-        for(auto alt:{DraftGuide{0,1,generator},DraftGuide{1,.9f,generator}})
-            assert(alt.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab)==cap);
+        assert(guide.width(off,cap,gap.data(),1.5f,eligible,rows,stride,vocab).count==cap);
+        assert(guide.width(policy,0,gap.data(),1.5f,eligible,rows,stride,vocab).count==0);
+        assert(guide.width(policy,cap,gap.data(),1.5f,eligible,rows.first(stride-1),stride,vocab).count==cap);
+        for(auto alt:{DraftGuide{0,1,generator},DraftGuide{1,.9f,generator}}){
+            auto fallback=alt.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab);
+            assert(fallback.count==cap && !fallback.guided && &fallback.costs(off,policy)==&off);
+        }
         if(cap>1){
             gap[0]=0;
             data[stride]=std::numeric_limits<float>::quiet_NaN();
-            assert(guide.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab)==1);
+            assert(guide.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab).count==1);
             data[0]=data[stride];
-            assert(guide.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab)==cap);
+            assert(guide.width(policy,cap,gap.data(),1.5f,eligible,rows,stride,vocab).count==cap);
         }
         assert(prior==generator);
         generator();
     }
     for(int k=1;k<=5;k++)assert(total[k]>0);
+    DraftPolicy ordinary;
+    ordinary.configure("22,32.67,38.15,48.06,59.43,70.57,75.76");
+    // Same 16 groups with two accepted guesses. Only the unguided
+    // price is over budget, even when the chosen counts coincide.
+    for(bool guided:{false,true}){
+        flash::SampledDraft state;
+        DraftGuide::Width block{1,guided};
+        const auto& costs=block.costs(ordinary,policy).cost;
+        for(int i=0;i<16;i++)state.observe(costs[block.count],costs[0],i<2);
+        for(int i=0;i<16;i++)assert(state.ready()==guided);
+        assert(state.ready());
+    }
+    for(int room=2;room<=16;room++){
+        int cap=DraftPolicy::budget(flash256::capacity-room,room-1,true);
+        assert((!cap || room>=5) && cap+1<=room-1);
+    }
 }
 """
         src = Path(__file__).resolve().parents[1] / "src"
