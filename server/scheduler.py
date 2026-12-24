@@ -1,6 +1,6 @@
 """Single writer for the worker protocol. HTTP clients never own a GPU turn."""
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import os
 import queue
@@ -54,7 +54,8 @@ class Request:
         if (len(tail) > self.count+1 or len(ids)+len(tail) > extent or
                 any(t < 0 or t >= 129280 for t in tail)):
             raise RuntimeError("invalid retained token sequence")
-        return Hint(self.slot, self.base, extent, ids+tail if tail else ids, self.image_key())
+        return Hint(self.slot, self.base, extent, ids+tail if tail else ids,
+                    self.image_key(), self.params[1])
 
     @property
     def extent(self):
@@ -69,6 +70,15 @@ class Hint:
     extent: int
     ids: list
     images: tuple = ()
+    allowance: int = 0
+
+    def with_growth(self):
+        # A short arrival next to a checkpoint can block the next turn's
+        # output budget. Prefer a gap, without reserving any extra rows.
+        if self.extent < 2048 or not self.allowance:
+            return self
+        gap = min(4096, self.allowance)
+        return replace(self, extent=self.extent + (gap+ALIGNMENT-1)//ALIGNMENT*ALIGNMENT)
 
     def score(self, job):
         # Only a placement hint. Worker checks exact IDs, image identity,
@@ -145,9 +155,11 @@ def reserve(job, active, capacity, hints=None):
         # An unrelated chat can use a free gap while retaining warm clients.
         vacant = free - set(hints)
         if vacant:
-            for base in candidates([*active, *hints.values()]):
-                if not any(overlap(base, h) for h in hints.values()) and place(base, min(vacant)):
-                    return True
+            idle = list(hints.values())
+            for ranges in ([h.with_growth() for h in idle], idle):
+                for base in candidates([*active, *ranges]):
+                    if not any(overlap(base, h) for h in ranges) and place(base, min(vacant)):
+                        return True
     for base in candidates(active):
         if place(base, min(free)):
             return True

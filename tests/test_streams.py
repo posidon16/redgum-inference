@@ -100,6 +100,35 @@ class Allocation(unittest.TestCase):
         self.assertIs(branch.checkpoint(["8320", "1"]), previous)
         self.assertIsNone(branch.checkpoint([]))
 
+    def test_small_arrivals_leave_room_for_the_next_turn(self):
+        # The worker releases unused generation rows after finishing.
+        # They aren't live, but immediately placing a short client there
+        # strands a much larger chat even on a mostly idle server.
+        for size in (8192, 8704):
+            shared = [4]*7738
+            main = Request((shared+[5]*(size-len(shared)-64), 2048, 1, 1, 0), True, ())
+            self.assertTrue(reserve(main, [], 262144, {}))
+            main.count = 54
+            hint = main.checkpoint([str(size), "0"]+["7"]*53)
+            hints = {0: hint}
+            active = []
+            for short in (80, 73):
+                peer = Request(([11]*short, 640, 1, 1, short), True, ())
+                self.assertTrue(reserve(peer, active, 262144, hints))
+                self.assertGreaterEqual(peer.base, size+2048)
+                active.append(peer)
+            side = Request((shared+[6]*21, 2048, 1, 1, 1), True, ())
+            self.assertTrue(reserve(side, active, 262144, hints))
+            self.assertEqual((side.slot, side.base, side.warm), (0, 0, True))
+            hints[0] = side.checkpoint([str(size), "1"])
+            resume = Request((main.params[0]+[8]*18, 2048, 1, 1, 2), True, ())
+            self.assertTrue(reserve(resume, active, 262144, hints))
+            self.assertEqual((resume.slot, resume.base, resume.warm), (0, 0, True))
+            # The extra gap is optional. Reuse it if it is the only fit.
+            last = Request(([9]*80, 640, 1, 1, 0), True, ())
+            self.assertTrue(reserve(last, [], size+768, {0: hint}))
+            self.assertEqual((last.slot, last.base), (1, size))
+
     def test_confirmed_tail_and_effective_extent(self):
         prompt = [9]*2048
         req = Request((prompt, 8192, 1, 1, 4), True, ())
