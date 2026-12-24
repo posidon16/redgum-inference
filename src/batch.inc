@@ -228,9 +228,27 @@ static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s){
         select_batch<<<num,256,0,s>>>(p,first,ratio);
     }
 }
+// Before the attention projections the query buffer is free. Pack the
+// inputs there and stream each native Engram weight panel directly
+// into the 64 MiB expansion buffer. The output consumes all of scratch.
+static void engram_panels(Prompt p,Quant w,Stream s){
+    constexpr int width=6144,cols=25600;
+    constexpr int step=(32*1024*1024)/width/256*256;
+    static_assert((size_t(step)*width)<=32*1024*1024);
+    static_assert(cols%256==0);
+    if(w.width!=width || w.rows!=cols || w.bits!=mx8 || p.n<2048){
+        prompt_dense(w,p.x,p.scratch,p.weights,p.n,s);
+        return;
+    }
+    for(int first=0;first<cols;first+=step){
+        int count=std::min(cols-first,step);
+        panel_mx8<<<dim3(width/128,count/16),256,0,s>>>(w,reinterpret_cast<NativeVec*>(p.weights),first);
+        runpanel(p.x,nullptr,p.scratch+first,p.query,p.weights,p.n,count,width,width,cols,width,s);
+    }
+}
 void prompt_attention(Prompt p,const Layer& l,Stream s){
     if(l.gate){
-        prompt_dense(l.ngram,p.x,p.scratch,p.weights,p.n,s);
+        engram_panels(p,l.ngram,s);
         engram_update<<<dim3(4,p.n),256,0,s>>>(p.f,l.gate,p.scratch);
     }
     connect_batch(p,l.attn,s);

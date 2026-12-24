@@ -1,6 +1,7 @@
 // Check native prefill expansion and scatter against the separate kernels.
 // Usage: build/bin/native_prompt [device]. No model files are needed.
 #include "trunk.hip"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -37,6 +38,61 @@ static void separate(Prompt p,const B* w,int offset,int count,const float* lut){
     expand_mx(w+2*mx::Active::matrix,p.weights,5120,1152,nullptr);
     matrix_product(p.low,p.weights,p.query,count,5120,1152,count<=32?0:count<128?1:3,nullptr);
     route_outputs<<<dim3(20,count),256>>>(p.query,ids,p.scratch);
+}
+
+// Compare all Engram columns on both sides of the panel threshold. Use
+// an odd final slab and protect both packed operands and the result.
+template<class T>
+__global__ void pattern(T* dst,int size,int kind){
+    int i=blockIdx.x*256+threadIdx.x;
+    if(i>=size)return;
+    unsigned h=i*2533329971u+341;
+    h^=h>>13;h*=0x7feb352d;
+    if(kind==0)dst[i]=narrow((int(h%10007)-5003)*.0002f);
+    if(kind==1)dst[i]=h%127+128*((h>>10)&1);
+    if(kind==2)dst[i]=118+h%10;
+}
+
+static void engram(){
+    constexpr int k=6144,cols=25600,max_n=2051,packed=32<<20,guard=1024;
+    B* bytes=room<B>(k*cols);
+    B* scales=room<B>(k*cols/1024);
+    pattern<<<k*cols/256,256>>>(bytes,k*cols,1);
+    pattern<<<k*cols/1024/256,256>>>(scales,k*cols/1024,2);
+    Quant w{k,cols,mx8,bytes,scales,nullptr,nullptr,nullptr};
+    Prompt p{};
+    p.x=room<U>(k*max_n);
+    p.scratch=room<U>(cols*max_n+guard);
+    p.query=room<U>(16384*max_n+guard);
+    p.weights=room<U>(packed+guard);
+    pattern<<<k*max_n/256,256>>>(p.x,k*max_n,0);
+    std::vector<U> reference(cols*max_n),chunk(1<<20);
+    auto safe=[](U* end){
+        std::vector<U> result(guard);
+        check(hipMemcpy(result.data(),end,guard*sizeof(U),hipMemcpyDeviceToHost));
+        if(result!=std::vector<U>(guard,0x5b5b))throw std::runtime_error("panel overrun");
+    };
+    for(int n:{2047,2048,2051}){
+        p.n=n;
+        prompt_dense(w,p.x,p.scratch,p.weights,n,nullptr);
+        check(hipGetLastError());
+        check(hipMemcpy(reference.data(),p.scratch,cols*n*sizeof(U),hipMemcpyDeviceToHost));
+        check(hipMemset(p.scratch,91,(cols*n+guard)*sizeof(U)));
+        check(hipMemset(p.query,91,(16384*n+guard)*sizeof(U)));
+        check(hipMemset(p.weights,91,(packed+guard)*sizeof(U)));
+        engram_panels(p,w,nullptr);
+        check(hipGetLastError());
+        safe(p.scratch+cols*n);safe(p.query+16384*n);safe(p.weights+packed);
+        for(int i=0;i<cols*n;i+=int(chunk.size())){
+            int count=std::min(int(chunk.size()),cols*n-i);
+            check(hipMemcpy(chunk.data(),p.scratch+i,count*sizeof(U),hipMemcpyDeviceToHost));
+            if(!std::equal(chunk.begin(),chunk.begin()+count,reference.begin()+i))
+                throw std::runtime_error("Engram output mismatch at "+std::to_string(n)+" rows");
+        }
+    }
+    for(auto* a:{p.x,p.scratch,p.query,p.weights})check(hipFree(a));
+    check(hipFree(bytes));check(hipFree(scales));
+    printf("Engram projection matched at 2047, 2048 and 2051 rows\n");
 }
 
 int main(int argc,char** argv)try{
@@ -83,6 +139,7 @@ int main(int argc,char** argv)try{
     printf("%d expert sizes matched including all unselected slots\n",tests);
     for(auto* a:{p.x,p.weights,p.query,p.low,p.temp,p.scratch})check(hipFree(a));
     check(hipFree(w));check(hipFree(p.items));check(hipFree(lut));
+    engram();
     return 0;
 }catch(const std::exception& error){
     fprintf(stderr,"%s\n",error.what());
