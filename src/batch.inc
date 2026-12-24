@@ -148,7 +148,7 @@ __global__ void score_batch(Prompt p,const U* keys,int first,int ratio,int layer
     if(n<=512 || int(blockIdx.x)*8>=n)return;
     score_impl(p.temp+4096*t,p.scratch+32*t,p.keep+t*flash256::mask_words,p.idx[blockIdx.y].scores,keys,n,layer>20 && n>16384);
 }
-__global__ void filter_batch(Prompt p,int first){
+template<bool compact=false> __global__ void filter_batch(Prompt p,int first){
     int t=first+blockIdx.x,n=p.start+t+1;
     if(n<=16384)return;
     Index* idx=p.idx+blockIdx.x;
@@ -159,7 +159,33 @@ __global__ void filter_batch(Prompt p,int first){
         idx->blocks[i]=i==count-1?INFINITY:v;
     }
     __syncthreads();
-    select_body<true>(idx->blocks,count,2048,p.keep+t*flash256::mask_words);
+    select_body<!compact>(idx->blocks,count,2048,p.keep+t*flash256::mask_words);
+}
+// Reuse the block-score workspace after layer 20. Removing masked
+// scores preserves ties by original position because the list is sorted.
+// If the cutoff itself can include masked (-inf) entries, replay the
+// full selector so even nonfinite inputs obey the original tie rule.
+__global__ void select_survivors(Prompt p,int first){
+    int t=first+blockIdx.x,n=p.start+t+1;
+    auto* idx=p.idx+blockIdx.x;
+    const int* kept=p.keep+t*flash256::mask_words;
+    int* selected=p.selected+t*512;
+    int count=surviving_rows(kept,n);
+    select_body<false>(idx->blocks,count,512,selected);
+    __syncthreads();
+    int i=threadIdx.x;
+    int a=selected[i],b=selected[i+256];
+    bool edge=order(idx->blocks[a])<=order(-INFINITY) || order(idx->blocks[b])<=order(-INFINITY);
+    if(__syncthreads_or(edge)){
+        for(int j=i;j<n;j+=256)idx->scores[j]=-INFINITY;
+        __syncthreads();
+        for(int j=i;j<count;j+=256)idx->scores[unpack_position(kept,j)]=idx->blocks[j];
+        __syncthreads();
+        select_body<false>(idx->scores,n,512,selected);
+    }else{
+        selected[i]=unpack_position(kept,a);
+        selected[i+256]=unpack_position(kept,b);
+    }
 }
 __global__ void select_batch(Prompt p,int first,int ratio){
     int t=first+blockIdx.x,n=(p.start+t+1)/ratio;
@@ -186,9 +212,19 @@ static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s){
         int num=p.n-first<64?p.n-first:64;
         int end=(p.start+first+num)/ratio;
         if(end<=512)continue;
+        // Choose the compact layout for whole tiles only. The layer
+        // writing the block list and all consumers use the same test.
+        if((p.mode&1) && l.index>20 && p.start+first>=16384){
+            score_matrix<false,true><<<dim3(128,num),128,0,s>>>(p,l.keys,first,ratio,l.index);
+            select_survivors<<<num,256,0,s>>>(p,first);
+            continue;
+        }
         if(p.mode&1)score_matrix<<<dim3((end+127)/128,num),128,0,s>>>(p,l.keys,first,ratio,l.index);
         else score_batch<<<dim3((end+7)/8,num),256,0,s>>>(p,l.keys,first,ratio,l.index);
-        if(l.index==20 && end>16384)filter_batch<<<num,256,0,s>>>(p,first);
+        if(l.index==20 && end>16384){
+            if((p.mode&1) && p.start+first>=16384)filter_batch<true><<<num,256,0,s>>>(p,first);
+            else filter_batch<<<num,256,0,s>>>(p,first);
+        }
         select_batch<<<num,256,0,s>>>(p,first,ratio);
     }
 }

@@ -6,10 +6,22 @@ __device__ inline Acc8 mma(M8 a,M8 b,Acc8 c){
 }
 // One wave compares 32 heads with 32 index keys. Each subgroup of
 // 16 lanes owns the same eight positions. Preserve head-reduction order.
-template<bool separate=false> __global__ void score_matrix(Prompt p,const U* keys,int first,int ratio,int layer){
+// All four full-resolution refreshes share the block list from layer 20.
+// Long prefill can pack the surviving eight-position blocks in ascending
+// order. The final block can be partial even though selection always
+// picks exactly 2,048 blocks. Keep the original position for every load.
+__device__ inline int surviving_rows(const int* kept,int n){
+    static_assert(flash256::mask_words>=2048 && flash256::capacity/8>=16384);
+    return 16384-min(7,max(0,kept[2047]*8+8-n));
+}
+__device__ inline int unpack_position(const int* kept,int index){
+    return kept[index/8]*8+(index&7);
+}
+template<bool separate=false,bool compact=false> __global__ void score_matrix(Prompt p,const U* keys,int first,int ratio,int layer){
     int t=first+blockIdx.y,n=(p.start+t+1)/ratio;
     const U* q=separate?p.idx[t].q:p.temp+t*4096;
     const int* filter=separate?p.idx[t].keep:p.keep+t*flash256::mask_words;
+    if constexpr(compact)n=surviving_rows(filter,n);
     int base=blockIdx.x*128+(threadIdx.x/32)*32;
     if(n<=512 || base>=n)return;
     int id=threadIdx.x&15,half=(threadIdx.x>>4)&1;
@@ -20,7 +32,8 @@ template<bool separate=false> __global__ void score_matrix(Prompt p,const U* key
         #pragma unroll
         for(int j=0;j<2;j++){
             int pos=base+16*j+id;
-            a[j]=pos<n?read8(keys+pos*128+k+half*8):M8{};
+            int key=compact && pos<n?unpack_position(filter,pos):pos;
+            a[j]=pos<n?read8(keys+key*128+k+half*8):M8{};
             b[j]=read8(q+(16*j+id)*128+k+half*8);
         }
         #pragma unroll
@@ -34,14 +47,17 @@ template<bool separate=false> __global__ void score_matrix(Prompt p,const U* key
     #pragma unroll
     for(int i=0;i<2;i++){
         int pos=base+16*i+8*half;
-        bool valid=layer<=20 || n<=16384 || pos>=n || (filter[pos/64] & (1<<((pos/8)&7)));
+        bool valid=compact || layer<=20 || n<=16384 || pos>=n || (filter[pos/64] & (1<<((pos/8)&7)));
         #pragma unroll
         for(int j=0;j<8;j++){
             float v=fmaxf(0.f,widen(narrow(result[i][0][j])))*w0+
                     fmaxf(0.f,widen(narrow(result[i][1][j])))*w1;
             #pragma unroll
             for(int b=8;b;b>>=1)v+=__shfl_xor(v,b,32);
-            if(!id && pos+j<n)p.idx[blockIdx.y].scores[pos+j]=valid?v:-INFINITY;
+            if(!id && pos+j<n){
+                if constexpr(compact)p.idx[blockIdx.y].blocks[pos+j]=v;
+                else p.idx[blockIdx.y].scores[pos+j]=valid?v:-INFINITY;
+            }
         }
     }
 }
