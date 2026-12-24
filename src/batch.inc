@@ -191,7 +191,7 @@ __global__ void select_batch(Prompt p,int first,int ratio){
     int t=first+blockIdx.x,n=(p.start+t+1)/ratio;
     if(n>512)select_body<false>(p.idx[blockIdx.x].scores,n,512,p.selected+t*512);
 }
-static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s){
+static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s,int lo,int hi){
     const int k=p.n/ratio,base=p.start/ratio;
     if(l.compressor){
         matrix_product(p.x,l.compressor,ratio==2?p.scratch:p.temp,p.n,512*ratio,5120,2,s);
@@ -208,8 +208,8 @@ static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s){
     matrix_product(p.low,l.iq,p.temp,p.n,4096,1280,3,s);
     index_rotate<<<dim3(32,p.n),128,0,s>>>(p.temp,p.temp,p.start,1);
     matrix_product(p.x,l.iweights,p.scratch,p.n,32,5120,0,s);
-    for(int first=0;first<p.n;first+=64){
-        int num=p.n-first<64?p.n-first:64;
+    for(int first=lo;first<hi;first+=64){
+        int num=hi-first<64?hi-first:64;
         int end=(p.start+first+num)/ratio;
         if(end<=512)continue;
         // Choose the compact layout for whole tiles only. The layer
@@ -246,7 +246,7 @@ static void engram_panels(Prompt p,Quant w,Stream s){
         runpanel(p.x,nullptr,p.scratch+first,p.query,p.weights,p.n,count,width,width,cols,width,s);
     }
 }
-void prompt_attention(Prompt p,const Layer& l,Stream s){
+void prompt_index(Prompt p,const Layer& l,Stream s,int lo,int hi){
     if(l.gate){
         engram_panels(p,l.ngram,s);
         engram_update<<<dim3(4,p.n),256,0,s>>>(p.f,l.gate,p.scratch);
@@ -267,7 +267,10 @@ void prompt_attention(Prompt p,const Layer& l,Stream s){
     prompt_panels(p,l.kv,p.x,keys,s);
     rms<512><<<p.n,256,0,s>>>(keys,l.kv_norm);
     window_batch<<<p.n,512,0,s>>>(keys,l.ring,p.start,p.n,ratio>0);
-    if(ratio)compressed_batch(p,l,ratio,s);
+    if(ratio)compressed_batch(p,l,ratio,s,lo,hi);
+}
+void prompt_values(Prompt p,const Layer& l,Stream s){
+    int ratio=l.index<2?0:l.index<20?2:1;
     if((p.mode&2) && p.n>=2)matrix_attention(p,l,ratio,s);
     else attend<0><<<dim3(32,p.n),256,0,s>>>(p.query,l.sink,p.window,l.compressed,p.selected,p.start,ratio,p.start);
     // The two output projections both have width 4096. Offset each

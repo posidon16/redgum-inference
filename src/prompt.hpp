@@ -7,6 +7,7 @@
 #include "workspace.hpp"
 #include "prompt_reads.hpp"
 #include "prompt_checks.hpp"
+#include "index_split.hpp"
 #include "prefix_cache.hpp"
 #include "vision.hpp"
 
@@ -63,11 +64,19 @@ struct Chunk {
         c.put(p.x,embed->data(),size_t(n)*hidden);
         ds::prompt_begin(p,c.stream);
     }
-    void attention(int l,const Engram::Embedding* data,PrefixCache* cache=nullptr){
+    void index(int l,const Engram::Embedding* data,int lo,int hi){
         c.select();
         if(data)c.put(p.x,data->data(),size_t(p.n)*6144);
         if(c.taps && l>=37)ds::capture_prompt_mean(c.taps,p,l-37,c.stream);
-        ds::prompt_attention(p,c.layer[l],c.stream);
+        ds::prompt_index(p,c.layer[l],c.stream,lo,hi);
+    }
+    void attention(int l,const Engram::Embedding* data,PrefixCache* cache=nullptr){
+        index(l,data,0,p.n);
+        attend_values(l,cache);
+    }
+    void attend_values(int l,PrefixCache* cache){
+        c.select();
+        ds::prompt_values(p,c.layer[l],c.stream);
         if(cache)cache->capture(c,p,l);
         c.get(partial,p.partial,p.n*hidden);
     }
@@ -261,11 +270,36 @@ struct PromptRunner {
                     }else read_rows(base,l);
                 }
                 tick(0);
+                // Both ranks have identical index inputs. Keep ownership
+                // fixed for the whole chunk so later layers can reuse
+                // layer 20's local block list. Only exchange the final
+                // indices. Peer access alone does not create exchange events.
+                bool share=run.exchange && n>=2048 && base+n>=16384 && part[0]->c.layer[l].iq &&
+                    (part[0]->p.mode&1) && (part[1]->p.mode&1) &&
+                    part[0]->c.direct() && part[1]->c.direct();
+                auto* data=has?rows.data():nullptr;
                 run.both([&](int r){
+                    auto& d=*part[r];
                     if constexpr(requires{source.data.loc;})
-                        if(part[r]->pipe)part[r]->pipe->preload(l,source.data);
-                    part[r]->attention(l,has?rows.data():nullptr,cache);
-                });tick(1);
+                        if(d.pipe)d.pipe->preload(l,source.data);
+                    if(!share){d.attention(l,data,cache);return;}
+                    auto work=IndexSplit::slice(base,n,l,r);
+                    d.index(l,data,work.begin,work.end);
+                    if(work.copy_begin<work.end){
+                        auto& peer=*part[1-r];
+                        int offset=512*work.copy_begin;
+                        size_t bytes=size_t(work.end-work.copy_begin)*512*sizeof(int);
+                        HIP_OK(hipMemcpyPeerAsync(peer.p.selected+offset,peer.c.card,
+                                                  d.p.selected+offset,d.c.card,bytes,d.c.stream));
+                    }
+                    d.c.announce(1);
+                },!share);
+                // Record both peer events before enqueueing either wait.
+                if(share)run.both([&](int r){
+                    part[r]->c.await_peer(part[1-r]->c,1);
+                    part[r]->attend_values(l,cache);
+                });
+                tick(1);
                 if(prefetch && has){
                     int next=l==1?base:base+capacity;
                     if(next<int(ids.size()) || extend)lookahead=std::async(std::launch::async,read_rows,next,l==1?14:1);
