@@ -28,6 +28,17 @@ template<class Read> inline void fill_draft_prefix(size_t& retained,size_t& writ
     }
 }
 
+// Both GPUs draw on the same host budget. Leave a read buffer on
+// each rank immediately beyond the retained prefix. The ordinary
+// residency check still validates the actual charge before use.
+inline size_t draft_room_limit(size_t available,size_t paid,size_t chunk){
+    constexpr size_t guard=14ull<<30;
+    require(chunk>0,"draft chunk size");
+    size_t grant=available>guard?(available-guard)/2:0;
+    size_t chunks=(std::min(paid,55*chunk)+grant)/chunk;
+    return chunks?std::min<size_t>(54,chunks-1)*chunk:0;
+}
+
 // Anonymous memory used for a retained prompt backup. Only give credit
 // for pages both written on a previous successful save and still resident.
 // Uncertainty about residency must not weaken the reserve.

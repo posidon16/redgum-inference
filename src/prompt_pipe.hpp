@@ -21,7 +21,7 @@ public:
     template<class Workspace> void reserve(Workspace& w,int n){
         look=0;
         if(n<4096 || !w.draft || !w.room || !w.extra)return;
-        constexpr int cap=216;
+        const int cap=int(w.room_limit/bytes);
         look=std::clamp(std::min(cap,w.limit)-int(w.extra/bytes),0,48);
         if(!look)return;
         space=w.draft+w.extra;

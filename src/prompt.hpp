@@ -200,7 +200,11 @@ struct PromptRunner {
         if(part[0]->arena){
             if constexpr(requires{source.data.transfers->commit();})source.data.transfers->commit();
             for(auto& d:part)d->arena->layout(d->p,std::min<int>(ids.size()-start,capacity));
-            for(auto& d:part)if(d->pipe)d->pipe->reserve(*d->arena,int(ids.size())-start);
+            const auto free_host=Guard::kb("MemAvailable:")*1024;
+            for(auto& d:part)if(d->pipe){
+                d->arena->plan_room(free_host);
+                d->pipe->reserve(*d->arena,int(ids.size())-start);
+            }
             size_t extra=part[0]->arena->extra;
             if(extra){
                 source.check();
