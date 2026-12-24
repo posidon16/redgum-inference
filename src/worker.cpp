@@ -828,7 +828,16 @@ int main(int argc,char** argv)try{
                     std::span<const int> next;
                     if(streams && job.length()-n>150 && chunk==batch.capacity && alone())
                         next=job.ids;
-                    best=batch.forward(ids,grouped,start,prefix,nullptr,n<job.length(),next);
+                    AssistStore* staging=nullptr;
+                    if(n-start>=4096 && allow_lending && reuse && reuse->extended() &&
+                       AssistStore::fits(job.length(),max_tokens,prefix && prefix->protects_history())){
+                        // Check the full reservation, including later slices.
+                        // The next decode begins with a fresh placement map.
+                        require(!source.transfers->cache && !retained,"live cache during prompt");
+                        reuse->reset();
+                        staging=reuse.get();
+                    }
+                    best=batch.forward(ids,grouped,start,prefix,nullptr,n<job.length(),next,staging);
                 }else for(int i=start;i<n;i++){
                     best=run.step(ids[i],source,i+1==n);
                     if(i%128==127)source.guard.check();

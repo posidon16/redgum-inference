@@ -155,7 +155,7 @@ struct PromptRunner {
     }
     template<class Source>int forward(std::span<const int> ids,Source& source,int start=0,
                       PrefixCache* cache=nullptr,const VisualRows* images=nullptr,bool more=false,
-                      std::span<const int> continuation={}){
+                      std::span<const int> continuation={},const AssistStore* staging=nullptr){
         require(ids.size() && ids.size()<=flash256::capacity,"prompt length");
         require(start>=0 && start<int(ids.size()) && start%2==0,"prompt offset");
         if(!start)run.tokens.clear();
@@ -203,7 +203,7 @@ struct PromptRunner {
             const auto free_host=Guard::kb("MemAvailable:")*1024;
             for(auto& d:part)if(d->pipe){
                 d->arena->plan_room(free_host);
-                d->pipe->reserve(*d->arena,int(ids.size())-start);
+                d->pipe->reserve(*d->arena,int(ids.size())-start,staging);
             }
             size_t extra=part[0]->arena->extra;
             if(extra){

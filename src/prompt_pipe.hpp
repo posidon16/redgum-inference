@@ -14,18 +14,24 @@ class PromptPipe {
     u8* ring;
     hipEvent_t ready[depth]{},consumed[depth]{};
     int look=0,order[layers*experts],skip[experts];
-    u8* space=nullptr;
+    static constexpr int ahead=96;
+    u8* staging[ahead]{};
 public:
-    // Staging slots follow the live tensors inside the draft loan. A
-    // prompt with a large workspace retains the original copy pipeline.
-    template<class Workspace> void reserve(Workspace& w,int n){
+    // Fill unused high history rows first. Only the remaining slots
+    // borrow from the draft and count towards its restoration budget.
+    template<class Workspace> void reserve(Workspace& w,int n,const AssistStore* loan){
         look=0;
-        if(n<4096 || !w.draft || !w.room || !w.extra)return;
-        const int cap=int(w.room_limit/bytes);
-        look=std::clamp(std::min(cap,w.limit)-int(w.extra/bytes),0,48);
-        if(!look)return;
-        space=w.draft+w.extra;
-        w.extra+=look*bytes;
+        if(n<4096 || !w.draft || !w.cache_draft || !w.extra)return;
+        if(loan){
+            auto rows=loan->staging(w.c.card);
+            require(rows.size()<=ahead,"history staging capacity");
+            for(auto* row:rows)staging[look++]=row;
+        }
+        int cap=std::min(w.limit,int(w.room_limit/bytes));
+        int extra=std::clamp(cap-int(w.extra/bytes),0,loan?ahead-look:48);
+        if(!extra)return;
+        for(int i=0;i<extra;i++)staging[look++]=w.draft+w.extra+i*bytes;
+        w.extra+=extra*bytes;
         w.room=std::max(w.room,((w.extra+w.chunk-1)/w.chunk)*w.chunk);
         require(w.extra<=w.limit*bytes && w.room<=w.limit*bytes,"draft loan capacity");
     }
@@ -42,7 +48,7 @@ public:
         std::partial_sort(ix,ix+take,ix+n,[&](int a,int b){return scores[a]<scores[b];});
         for(int i=0;i<take;i++){
             skip[ix[i]]=i;
-            transfer.put(space+i*bytes,source.pool[transfer.card].base+(~loc[ix[i]])*bytes,bytes);
+            transfer.put(staging[i],source.pool[transfer.card].base+(~loc[ix[i]])*bytes,bytes);
         }
     }
     explicit PromptPipe(int r):transfer(r),ring(transfer.allocate<u8>(depth*bytes)){
@@ -104,7 +110,7 @@ public:
             if(loc<0){
                 HIP_OK(hipStreamWaitEvent(c.stream,ready[k],0));
                 dev=ring+k*bytes;
-            }else if(loc>=layers*experts)dev=space+bytes*(loc-layers*experts);
+            }else if(loc>=layers*experts)dev=staging[loc-layers*experts];
             else dev=resident_slot(c.hot.get(),loc);
             ds::prompt_expert(p,dev,groups.starts[e],count,table,c.stream);
             if(loc<0){

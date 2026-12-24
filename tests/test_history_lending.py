@@ -59,6 +59,7 @@ int main(){
     }
     arena->reset(&scores);
     assert(arena->size()==77);
+    try { arena->staging(0);assert(false); } catch(const std::runtime_error&) {}
     for(int r=0;r<2;r++){
         for(int k=1;k<77;k++){
             auto p=arena->address(r,k);
@@ -77,6 +78,15 @@ int main(){
     for(int k=0;k<3;k++)assert(arena->place(k)>=0);
     arena->reset();
     assert(arena->size()==1 && !arena->present(1));
+    for(int r=0;r<2;r++){
+        auto staged=arena->staging(r);
+        assert(staged.size()==76);
+        for(int i=0;i<76;i++){
+            assert(staged[i][0]==i+1 && staged[i][bytes-1]==i+1);
+            staged[i][0]=staged[i][bytes-1]=0x87;
+        }
+    }
+    for(auto a:ranges)assert(a.lo[-1]==0x3a && a.hi[0]==0x5d);
     try { arena->address(0,1);assert(false); } catch(const std::runtime_error&) {}
     arena->reset(&scores);
     assert(arena->size()==77 && !arena->present(2));

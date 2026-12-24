@@ -4,6 +4,7 @@
 #include "context_size.h"
 #include "mx_layout.h"
 #include <algorithm>
+#include <span>
 namespace flash {
 // Prompt-only device buffers hold independent immutable copies during
 // generation. Logical IDs survive CPU pool swaps. Rank threads only read
@@ -87,6 +88,12 @@ public:
         clock=0;hits=saved=uploads=overflow=0;
     }
     void layer(){++clock;}
+    // A drained prompt can reuse just the high history rows. The ordinary
+    // slots overlap live prompt tensors and must stay out of this span.
+    std::span<u8* const> staging(int r)const{
+        require(r>=0 && r<2 && extended() && !heat && active==ordinary[r],"live decode cache");
+        return {dev[r]+ordinary[r],size_t(limit[r]-ordinary[r])};
+    }
     u8* address(int r,int slot)const{
         if(slot<0 || slot>=size())throw std::runtime_error("inactive assist address");
         return dev[r][slot];
