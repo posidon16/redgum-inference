@@ -30,6 +30,13 @@ public:
         return !protected_history && prompt>0 && generated>0 &&
                prompt<=reserved-6 && generated<=reserved-6-prompt;
     }
+    // An idle slot can still own compressed rows. Apply the six-row
+    // margin to active jobs in physical coordinates, including the base.
+    static bool can_lend(int base,int extent,int prompt,int generated,bool protected_history){
+        if(!extent)return true;
+        if(base+extent>reserved || protected_history)return false;
+        return (!prompt && !generated) || fits(base+prompt,generated,false);
+    }
     // Call once after the fixed prompt buffers have been added. The
     // four histories live in layers 2, 8, 14 and 20. Other layers alias
     // these allocations and must never be added a second time.

@@ -91,16 +91,24 @@ public:
         jobs[id].active=true;
         jobs[id].reusable=reuse;
     }
-    void release_prefix(Job& job,bool cancelled){
+    // Optional fields on the private time/cancelled record. Serial IPC
+    // is unchanged. Send only the suffix IDs used by the placement hint.
+    void release_prefix(Job& job,bool cancelled,FILE* out){
         // Only a retained prefix can keep an idle range. In particular a
         // completed no-cache request must not permanently disable scratch
         // loans above 32K for unrelated clients on lower slots.
         require(&job==jobs+current && job.active,"unbound stream release");
         auto& s=slot[current];
         auto& cache=*s.cache;
-        if(cache.protects_history() || (job.reusable && !cancelled)){
+        const bool restored=cache.protects_history();
+        if(restored || (job.reusable && !cancelled)){
             cache.finish(job.length());
             s.extent=std::min(s.extent,cache.device_extent());
+            if(s.extent){
+                fprintf(out," %d %d",s.extent,int(restored));
+                if(!restored)
+                    for(int id:cache.retained_tail(job.length()))fprintf(out," %d",id);
+            }
         }else{
             cache.clear();
             s.extent=0;
@@ -227,7 +235,12 @@ public:
         }
     }
     bool lendable()const{
-        for(auto& s:slot)if(s.extent && s.base+s.extent>32768)return false;
+        for(int i=0;i<4;i++){
+            const auto& s=slot[i];
+            const auto& j=jobs[i];
+            if(!AssistStore::can_lend(s.base,s.extent,j.length(),j.limit,s.cache->protects_history()))
+                return false;
+        }
         return true;
     }
     PrefixCache* bind(int id,bool opening){

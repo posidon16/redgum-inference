@@ -530,7 +530,7 @@ int main(int argc,char** argv)try{
         streams=std::make_unique<Sequences>(run,*verifier,known.get(),std::move(prefix));
     }
     fprintf(out,"ready\n");fflush(out);
-    bool generating=false,greedy_mode=false;
+    bool generating=false,greedy_mode=false,lending_mode=false;
     auto drain=[&]{
         if(!generating)return;
         generating=false;
@@ -557,10 +557,11 @@ int main(int argc,char** argv)try{
         // No code above this boundary consults DSpark routed weights.
         // This includes cancellation, prompt-only chunks and exact hits.
         if(streams)batch.restore_draft();
-        if(generating && greedy==greedy_mode)return;
+        if(generating && greedy==greedy_mode && lend==lending_mode)return;
         drain();
         generating=true;
         greedy_mode=greedy;
+        lending_mode=lend;
         source.layer_moves=layer_moves;
         if(analyze && !after_suite)run.timing=&generation;
 #ifdef FLASH_CLAMP
@@ -590,9 +591,10 @@ int main(int argc,char** argv)try{
         const auto wait=job.wait;
         double prompt=std::chrono::duration<double>(first-begin).count();
         double decode=std::chrono::duration<double>(Clock::now()-first).count();
-        if(streams)streams->release_prefix(job,false);
+        fprintf(out,"time %.9f %.9f %d",prompt,decode,reused);
+        if(streams)streams->release_prefix(job,false,out);
         else if(prefix)prefix->finish(n);
-        fprintf(out,"time %.9f %.9f %d\n",prompt,decode,reused);fflush(out);
+        fputc('\n',out);fflush(out);
         printf("moves=%ld wait=%.6f hits=%.2f%%\n",source.transfers->moved-moves,source.transfers->waited-wait,
                100.*source.hits/std::max(1L,source.evaluated));
         if(proposals.early || proposals.late)
@@ -728,9 +730,10 @@ int main(int argc,char** argv)try{
             batch.discard_ahead();
             drain();
             source.transfers->commit();
-            streams->release_prefix(job,true);
+            fprintf(out,"cancelled %d",slot);
+            streams->release_prefix(job,true,out);
             job=Sequences::Job{};
-            fprintf(out,"cancelled %d\n",slot);fflush(out);
+            fputc('\n',out);fflush(out);
             continue;
         }
         if(opening){
