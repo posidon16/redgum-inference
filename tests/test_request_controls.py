@@ -127,6 +127,63 @@ class Tools(unittest.TestCase):
         with self.assertRaises(ValueError):
             turns(dict(a, is_error="false"))
 
+    def test_invalid_json_values_stay_text(self):
+        for value in ("NaN", "1e999", "-Infinity", '{"x":[Infinity]}', r'"\ud800"'):
+            param = '<｜DSML｜ parameter name="n" string="false">'+value+'</｜DSML｜ parameter>'
+            call = adapter.START+'<｜DSML｜ invoke name="f">'+param+'</｜DSML｜ invoke>'+adapter.END
+            with self.subTest(value=value):
+                self.assertEqual(adapter.parse_block(call, {"f"}), [])
+
+    def test_valid_json_values_keep_their_types(self):
+        arg = {"symbol": "NaN", "letters": "ñ🐈", "values": [1e300, False, None]}
+        param = '<｜DSML｜ parameter name="x" string="false">'+json.dumps(arg)+'</｜DSML｜ parameter>'
+        call = adapter.START+'<｜DSML｜ invoke name="f">'+param+'</｜DSML｜ invoke>'+adapter.END
+        with patch.object(adapter.json, "loads", side_effect=RecursionError):
+            self.assertEqual(adapter.parse_block(call, {"f"}), [])
+        parsed, = adapter.parse_block(call, {"f"})
+        self.assertEqual(json.loads(parsed["function"]["arguments"]), {"x": arg})
+
+    def test_calls_split_at_every_character(self):
+        class Events(BytesIO):
+            def write(self, data, final=False):
+                return super().write(data)
+        call = adapter.START+'<｜DSML｜ invoke name="f"></｜DSML｜ invoke>'+adapter.END
+        sink = SimpleNamespace(path=api.CHAT, measure=False)
+        for suffix, stop, valid in (("", "stop", True), ("", "length", False),
+                                    (" extra", "stop", False), (call, "stop", False)):
+            events = Events()
+            text = "before "+call+suffix
+            rows = [dict(choices=[dict(text=c, finish_reason=None)]) for c in text]
+            rows.append(dict(choices=[dict(text="", finish_reason=stop)], usage={"completion_tokens": len(text)}))
+            lines = [b"data: "+json.dumps(v).encode() for v in rows]+[b"data: [DONE]"]
+            adapter.Chat.forward(sink, {}, {"f"}, lines, events)
+            chunks = [json.loads(s[6:])["choices"][0] for s in events.getvalue().splitlines()
+                      if s.startswith(b"data: {")]
+            content = "".join(c["delta"].get("content", "") for c in chunks)
+            calls = [v for c in chunks for v in c["delta"].get("tool_calls", [])]
+            self.assertEqual(content, "before " if valid else text)
+            self.assertEqual(len(calls), int(valid))
+            self.assertEqual(chunks[-1]["finish_reason"], "tool_calls" if valid else stop)
+
+    def test_worker_error_is_terminal(self):
+        error = {"error": {"message": "worker error"}}
+        lines = [b'data: {"choices":[{"text":"part","finish_reason":null}]}',
+                 b"data: "+json.dumps(error).encode(), b"data: [DONE]"]
+        for path in (api.CHAT, api.RESPONSES, api.MESSAGES):
+            with self.subTest(path=path):
+                sink = SimpleNamespace(path=path, input_count=12, measure=False, reply=Mock())
+                events = BytesIO()
+                adapter.Chat.forward(sink, {"_names": {}}, set(), lines, events)
+                data = events.getvalue()
+                self.assertNotIn(b"[DONE]", data)
+                self.assertNotIn(b"response.completed", data)
+                self.assertNotIn(b"message_stop", data)
+                self.assertEqual(data.count(b"worker error"), 1)
+                if path != api.CHAT:
+                    self.assertIn(b"event: error", data)
+                adapter.Chat.forward(sink, {"_names": {}}, set(), lines, None)
+                sink.reply.assert_called_once_with(503, error)
+
     def test_invalid_calls_stay_text(self):
         xml = '<｜DSML｜ invoke name="f"><｜DSML｜ parameter name="n" string="true">7</｜DSML｜ parameter></｜DSML｜ invoke>'
         call = adapter.START + xml + adapter.END
