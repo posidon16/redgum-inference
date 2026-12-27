@@ -1,6 +1,6 @@
 # Sampled generation and thinking in v0.4.0
 
-On the [reference system](../README.md#reference-system), a single user went from **32.54 to 58.97 tokens/s** at temperature 1.0 with medium thinking on three public prompts. The model can spend many tokens reasoning before you see an answer. See [generation controls](clients.md#generation-controls-in-v040) for changing the defaults in your client.
+On the [reference system](../README.md#reference-system), a single user went from **32.54 to 58.97 tokens/s** at temperature 1.0 with medium thinking on three public prompts. The model can spend many tokens reasoning before you see an answer. See [generation controls](clients.md#generation-controls) for changing the defaults in your client.
 
 ## Same prompts and seeds on both versions
 

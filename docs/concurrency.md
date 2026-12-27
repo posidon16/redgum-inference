@@ -2,6 +2,27 @@
 
 One loaded model can handle up to four independent replies. [Enable concurrency](hardware.md#concurrency) on the worker. Serial generation remains the default. Each client has its own attention history, sampling state and prefix cache. Requests reserve space for the prompt and the maximum output in the same 256K pool, so a large request can make others wait.
 
+## v0.5.0 results
+
+Each cell shows **combined generated tokens/s, v0.4.0 → v0.5.0**, on the same two R9700s. For one client we pooled four individual tasks. For two, three and four clients we measured the interval from the last client's first token to the first client's last token. This measures how quickly the clients generate together. The [complete-answer test](benchmarks-v0.5.0.md#streaming-with-four-clients) includes prompt processing and the wait for the last client to finish.
+
+| Thinking | Temperature | 1 client | 2 clients | 3 clients | 4 clients |
+|---|---:|---:|---:|---:|---:|
+| Off | 0.0 | 57.99 → 58.43 | 66.45 → 66.71 | 61.37 → 61.73 | 72.64 → 72.91 |
+| Off | 0.2 | 58.25 → 58.48 | 64.66 → 65.07 | 60.42 → 60.80 | 71.86 → 72.24 |
+| Off | 0.5 | 58.42 → 58.52 | 64.51 → 64.60 | 61.71 → 61.95 | 72.79 → 73.25 |
+| Off | 0.7 | 58.48 → 58.77 | 64.15 → 64.49 | 61.10 → 61.35 | 71.96 → 72.37 |
+| Off | 1.0 | 58.03 → 58.23 | 61.77 → 61.82 | 59.49 → 59.84 | 70.71 → 71.79 |
+| Medium | 0.0 | 58.34 → 58.45 | 66.13 → 66.63 | 61.74 → 61.94 | 73.43 → 73.82 |
+| Medium | 0.2 | 62.35 → 62.66 | 65.51 → 65.94 | 63.56 → 64.02 | 74.11 → 74.76 |
+| Medium | 0.5 | 60.12 → 60.59 | 64.83 → 65.18 | 62.04 → 62.01 | 73.42 → 73.32 |
+| Medium | 0.7 | 61.60 → 61.78 | 63.34 → 63.33 | 61.93 → 61.92 | 74.11 → 73.98 |
+| Medium | 1.0 | 60.02 → 60.36 | 64.33 → 64.22 | 64.26 → 64.45 | 75.71 → 76.01 |
+
+We used the [original four tasks and seed schedule](#test-method), a 512-token limit, top-p 1.0 and the adaptive scheduler. We ran the release and candidate in both orders with fresh processes. All grouped replies matched their isolated references. At temperature 1.0 and medium thinking, the original seeds used the full 512 tokens for reasoning. Per-client averages for that row appear in the [README](../README.md#concurrent-generation).
+
+The scheduler now uses the history length confirmed by the worker when reserving space for a short branch. See [the coding conversation test](benchmarks-v0.5.0.md#returning-to-a-coding-conversation) for cases where this helps, and [streaming pauses](benchmarks-v0.5.0.md#streaming-with-four-clients) for the measured trade-offs.
+
 ## v0.4.0 results
 
 We ran the native profile on an EPYC 7642 with 28 CPU workers, 2,384 permanent GPU expert slots and two 32 GiB R9700s. Each cell shows **combined generated tokens/s (mean per client)**. We measure only the interval when every client is generating, from the last client’s first token to the first client’s last token. Rates include reasoning.
