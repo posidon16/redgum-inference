@@ -100,7 +100,7 @@ public:
     float threshold=0;
     DraftPolicy policy,sampled_policy;
     enum class DraftMode { ordinary, paired_greedy, paired_sampled };
-    int draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap,
+    DraftGuide::Width draft(Request& q,Runner& run,Dynamic& source,int token,int* ids,int cap,
               const DraftGuide* guide=nullptr,DraftMode mode=DraftMode::ordinary){
         auto begin=std::chrono::steady_clock::now();
         int pos=run.tokens.size();
@@ -130,10 +130,13 @@ public:
         static_assert(spark::width==5);
         int count=mode==DraftMode::ordinary?policy.choose(head->margins,threshold,cap):
                   DraftPolicy::paired(head->margins,threshold,cap,mode==DraftMode::paired_sampled);
-        if(read_peaks && sampled_policy.price)
-            count=guide->width(sampled_policy,count,head->margins,threshold,
+        DraftGuide::Width width{count,false};
+        if(read_peaks && sampled_policy.price){
+            width=guide->width(sampled_policy,count,head->margins,threshold,
                                std::span<const int>(ids+1,cap),head->peak_rows(cap),
                                spark::Engine::peak_size,spark::vocab);
+            count=width.count;
+        }
         // Longer paths condition later guesses on this first token.
         // Leave them intact. Packed clients also keep the original path.
         if(read_peaks && count==1)ids[1]=guide->guess(ids[1],head->peak_rows(),spark::vocab);
@@ -147,7 +150,7 @@ public:
                     pos,cap,1000*draft_time,v[0],v[0],v[1],v[2],v[3],v[4]);
             }
         }
-        return count;
+        return width;
     }
 #endif
     using Segment=BlockTrial<6>::Segment;
@@ -227,8 +230,10 @@ public:
         auto begin=std::chrono::steady_clock::now();
 #ifdef FLASH_SPARK
         double draft_time=q.drafting;
+        DraftGuide::Width offered{0,false};
         if(head){
-            count=draft(q,run,source,token,ids,cap,&guide);
+            offered=draft(q,run,source,token,ids,cap,&guide);
+            count=offered.count;
             draft_time=q.drafting-draft_time;
         }else
 #endif
@@ -270,7 +275,10 @@ public:
             block.keep(result.accepted+1);
 #ifdef FLASH_SPARK
             if(head){
-                q.sampling.observe(policy.cost[count],policy.cost[0],result.accepted);
+                // Only charge the sampled curve when it actually chose this
+                // width. Top-p and invalid peak data use the ordinary path.
+                const auto& prices=offered.costs(policy,sampled_policy).cost;
+                q.sampling.observe(prices[count],prices[0],result.accepted);
                 if(guide.applicable())q.shortlist.record(block.score_epoch,result.accepted+1);
             }
 #endif

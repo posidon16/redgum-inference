@@ -82,25 +82,32 @@ struct DraftGuide {
     // A prefix of length j can only save work if all prior tokens match.
     // Longer paths depend on DSpark's first choice, so only the one-token
     // alternative can include the CDF-guided replacement.
-    int width(const DraftPolicy& policy,int fallback,const float* margins,float threshold,
+    struct Width {
+        int count;
+        bool guided;
+        const DraftPolicy& costs(const DraftPolicy& ordinary,const DraftPolicy& sampled)const{
+            return guided?sampled:ordinary;
+        }
+    };
+    Width width(const DraftPolicy& policy,int fallback,const float* margins,float threshold,
               std::span<const int> path,std::span<const float> peaks,int stride,int vocab)const{
         if(!applicable() || !policy.price || !fallback || path.empty() || path.size()>5 ||
-           stride<=0 || peaks.size()/stride<path.size())return fallback;
+           stride<=0 || peaks.size()/stride<path.size())return {fallback,false};
         auto copy=rng;
         double prefix=1,saved=0,best=0;
         int selected=1;
         for(size_t j=0;j<path.size();++j){
             if(j && margins[j-1]<threshold)break;
-            if(!(margins[j]>=0 && std::isfinite(margins[j])))return fallback;
+            if(!(margins[j]>=0 && std::isfinite(margins[j])))return {fallback,false};
             auto draw=std::generate_canonical<double,53>(copy);
             auto h=hint(path[j],peaks.subspan(j*stride,stride),vocab,draw,margins[j]);
-            if(!h.peak)return fallback;
+            if(!h.peak)return {fallback,false};
             prefix*=h.peak;
             saved+=prefix;
             double gain=policy.price*(j?saved:h.adjusted)-(policy.cost[j+1]-policy.cost[0]);
             if(!j || gain>best){best=gain;selected=int(j)+1;}
         }
-        return selected;
+        return {selected,true};
     }
 };
 }

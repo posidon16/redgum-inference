@@ -31,12 +31,19 @@ struct Workspace {
         deferred=std::max(deferred,extra);
         saved=false;
     }
-    size_t room=std::getenv("DS_DRAFT_RAM")?44*chunk:0;
+    const bool cache_draft=std::getenv("DS_DRAFT_RAM")!=nullptr;
+    size_t room=cache_draft?44*chunk:0,room_limit=room;
+    void plan_room(size_t available){
+        if(!extra || !draft || !cache_draft)return;
+        room_limit=draft_room_limit(available,written,chunk);
+        room=std::min(room_limit,std::max(room,44*chunk));
+        retained=std::min(retained,room);
+    }
     void conserve(){
         // No retained data is required for correctness. Return to the
         // fixed-size SSD path if memory is tight before the next save.
-        if(draft && room){
-            room=retained=written=0;
+        if(draft && cache_draft && (room || written)){
+            room=room_limit=retained=written=0;
             require(!madvise(backup.base,backup.length,MADV_DONTNEED),"release draft cache");
         }
     }

@@ -34,10 +34,16 @@ def parse_block(text,names):
             p=PARAM.match(params)
             if not p or p[1] in args:return []
             try:args[p[1]]=p[3] if p[2]=='true' else json.loads(p[3])
-            except ValueError:return []
+            except (ValueError,RecursionError):return []
             params=params[p.end():].strip()
+        # Reject non-finite numbers and unpaired surrogates before a
+        # partially valid block can become an executable tool call.
+        try:
+            arguments=json.dumps(args,ensure_ascii=False,allow_nan=False)
+            arguments.encode('utf-8')
+        except (ValueError,RecursionError):return []
         calls.append(dict(id='call_'+secrets.token_hex(10),type='function',
-            function=dict(name=m[1],arguments=json.dumps(args,ensure_ascii=False))))
+            function=dict(name=m[1],arguments=arguments)))
         rest=rest[m.end():].strip()
     return calls
 
@@ -46,6 +52,7 @@ RENDER=Renderer(FMT,FOLDER)
 
 def prepare(body):
     if not isinstance(body,dict) or body.get("model")!=serve.NAME:raise ValueError("Unknown model")
+    body=generation.request_options(body)
     messages=body.get('messages')
     if not isinstance(messages,list) or not messages:raise ValueError("Messages required")
     tools=body.get('tools') or []

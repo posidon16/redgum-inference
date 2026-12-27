@@ -12,8 +12,8 @@ __device__ inline U bf16_bits(float v){
     W x=__float_as_uint(v);
     return (x+32767+((x>>16)&1))>>16;
 }
-template<int M,int N,int G=0>
-__global__ void gemm(const U* __restrict__ a,const U* __restrict__ b,U* __restrict__ c,int rows,int cols,int k,int xs,int ys,int bs){
+template<int M,int N,int G=0,bool scatter=false>
+__global__ void gemm(const U* __restrict__ a,const U* __restrict__ b,U* __restrict__ c,int rows,int cols,int k,int xs,int ys,int bs,const int* mapping=nullptr){
     int lane=threadIdx.x&31,half=lane/16,id=lane%16;
     int bx=blockIdx.x,by=blockIdx.y;
     if constexpr(G>0){
@@ -55,7 +55,7 @@ __global__ void gemm(const U* __restrict__ a,const U* __restrict__ b,U* __restri
             #pragma unroll
             for(int i=0;i<8;i++){
                 int r=row+16*m+8*half+i;
-                if(r<rows && j<cols)c[r*ys+j]=bf16_bits(acc[m][n][i]);
+                if(r<rows && j<cols)c[(scatter?mapping[r]:r)*ys+j]=bf16_bits(acc[m][n][i]);
             }
         }
     }
@@ -75,9 +75,7 @@ void matrix_product(const U* x,const U* w,U* y,int n,int rows,int k,int tile,Str
 }
 // One lane expands eight K values. Each four-lane group covers one
 // 32-value native MXFP4 block using its original exponent byte.
-template<int K> __global__ void unpack(const B* packed,U* out,int rows){
-    int item=blockIdx.x*256+threadIdx.x;
-    if(item>=rows*K/8)return;
+template<int K> __device__ inline void expand_vector(const B* packed,U* out,int item){
     int r=item/(K/8),k=item%(K/8),block=k/4,lane=block%32,g=k%4;
     const B* tile=packed+r*(K==5120?mx::Active::gate:mx::Active::down)+(block/32)*mx::Active::tile;
     int n=min(32,K/32-(block/32)*32);
@@ -98,6 +96,37 @@ template<int K> __global__ void unpack(const B* packed,U* out,int rows){
         }
     }
     reinterpret_cast<I8*>(out)[item]=value;
+}
+// The two BF16 matrices fit together in the existing expansion area.
+// Independent workgroups decode either matrix or gather the input rows.
+constexpr int gate_items=2304*5120,down_items=1152*5120;
+static_assert(gate_items+down_items<=32*1024*1024);
+__global__ void mixed_expand(const B* w,U* out,const U* x,const int* items,U* rows){
+    constexpr int gates=gate_items/2048,down=down_items/2048;
+    int j=blockIdx.x;
+    if(j<gates)expand_vector<5120>(w,out,j*256+threadIdx.x);
+    else if(j<gates+down)expand_vector<1152>(w+2*mx::Active::matrix,out+gate_items,(j-gates)*256+threadIdx.x);
+    else{
+        int at=(j-gates-down)*256+threadIdx.x;
+        rows[at]=x[items[at/5120]/6*5120+at%5120];
+    }
+}
+void gather_expert(const B* w,U* weights,const U* x,const int* items,U* rows,int count,Stream s){
+    int blocks=(gate_items+down_items)/2048+count*20;
+    mixed_expand<<<blocks,256,0,s>>>(w,weights,x,items,rows);
+}
+void scatter_expert(const U* x,const U* w,U* out,const int* items,int count,Stream s){
+    auto launch=[&]<int M,int N>(){
+        const dim3 grid(5120/(64*N),(count+16*M-1)/(16*M));
+        gemm<M,N,0,true><<<grid,128,0,s>>>(x,w,out,count,5120,1152,1152,5120,1152,items);
+    };
+    if(count<=32)launch.template operator()<1,2>();
+    else if(count<128)launch.template operator()<2,2>();
+    else launch.template operator()<4,4>();
+}
+template<int K> __global__ void unpack(const B* packed,U* out,int rows){
+    int item=blockIdx.x*256+threadIdx.x;
+    if(item<rows*K/8)expand_vector<K>(packed,out,item);
 }
 void expand_mx(const B* p,U* out,int rows,int width,Stream s){
     int blocks=(rows*width/8+255)/256;

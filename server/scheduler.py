@@ -1,6 +1,6 @@
 """Single writer for the worker protocol. HTTP clients never own a GPU turn."""
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import os
 import queue
@@ -30,6 +30,32 @@ class Request:
     admitted: float = 0.
     deferred: int = 0
     times: list = field(default_factory=list)
+    hint: "Hint | None" = None
+
+    def image_key(self):
+        return tuple((pos, img.h, img.w, img.digest) for pos, img in self.images)
+
+    def checkpoint(self, fields):
+        # Only the worker knows which generated rows and preview markers
+        # survived verification. A protected side turn restores the old hint.
+        if not fields:
+            return None
+        if not self.reuse or len(fields) < 2 or fields[1] not in ("0", "1"):
+            raise RuntimeError("unexpected cache record")
+        extent = int(fields[0])
+        if not 0 < extent <= self.extent or extent % ALIGNMENT:
+            raise RuntimeError("invalid retained extent")
+        if fields[1] == "1":
+            if len(fields) != 2 or (self.hint and self.hint.extent != extent):
+                raise RuntimeError("inconsistent restored extent")
+            return self.hint
+        tail = list(map(int, fields[2:]))
+        ids = self.params[0]
+        if (len(tail) > self.count+1 or len(ids)+len(tail) > extent or
+                any(t < 0 or t >= 129280 for t in tail)):
+            raise RuntimeError("invalid retained token sequence")
+        return Hint(self.slot, self.base, extent, ids+tail if tail else ids,
+                    self.image_key(), self.params[1])
 
     @property
     def extent(self):
@@ -43,10 +69,22 @@ class Hint:
     base: int
     extent: int
     ids: list
+    images: tuple = ()
+    allowance: int = 0
+
+    def with_growth(self):
+        # A short arrival next to a checkpoint can block the next turn's
+        # output budget. Prefer a gap, without reserving any extra rows.
+        if self.extent < 2048 or not self.allowance:
+            return self
+        gap = min(4096, self.allowance)
+        return replace(self, extent=self.extent + (gap+ALIGNMENT-1)//ALIGNMENT*ALIGNMENT)
 
     def score(self, job):
         # Only a placement hint. Worker checks exact IDs, image identity,
         # marks and output budget before touching cached positions.
+        if self.images != job.image_key():
+            return 0
         a, b = self.ids, job.params[0]
         limit = min(len(a), len(b))
         if limit < 128 or a[:128] != b[:128]:
@@ -87,6 +125,9 @@ def reserve(job, active, capacity, hints=None):
         job.remaining = len(job.params[0])
         job.admitted = time.monotonic()
         if hints is not None:
+            previous = hints.get(slot)
+            if job.reuse and previous and previous.base == base and previous.extent <= job.extent:
+                job.hint = previous
             for key, old in list(hints.items()):
                 if key == slot or overlap(base, old):
                     del hints[key]
@@ -99,7 +140,14 @@ def reserve(job, active, capacity, hints=None):
             if not score:
                 break
             # A shorter branch may need to restore an earlier, longer turn.
-            job.retained = min(old.extent, (job.extent+4095)//4096*4096)
+            # The protected suffix can cross a 4K growth boundary. Keep
+            # its real extent only for nearby branches, with a smaller
+            # admission still available if that range is no longer free.
+            near = score >= 2048 and len(job.params[0])-score <= 128 and len(old.ids)-score <= 4096
+            if near and old.extent <= job.extent+4096:
+                job.retained = old.extent
+            else:
+                job.retained = min(old.extent, (job.extent+4095)//4096*4096)
             if place(old.base, old.slot):
                 job.warm = score >= 2048 and len(job.params[0])-score <= 150
                 return True
@@ -107,9 +155,11 @@ def reserve(job, active, capacity, hints=None):
         # An unrelated chat can use a free gap while retaining warm clients.
         vacant = free - set(hints)
         if vacant:
-            for base in candidates([*active, *hints.values()]):
-                if not any(overlap(base, h) for h in hints.values()) and place(base, min(vacant)):
-                    return True
+            idle = list(hints.values())
+            for ranges in ([h.with_growth() for h in idle], idle):
+                for base in candidates([*active, *ranges]):
+                    if not any(overlap(base, h) for h in ranges) and place(base, min(vacant)):
+                        return True
     for base in candidates(active):
         if place(base, min(free)):
             return True
@@ -234,8 +284,8 @@ class Scheduler:
                             self.live.remove(x)
                             if self.previous is x:
                                 self.previous = None
-                            if packet and x.reuse and len(x.params[0]) >= 256:
-                                self.hints[x.slot] = Hint(x.slot, x.base, x.extent, x.params[0])
+                            if x.hint is not None:
+                                self.hints[x.slot] = x.hint
                         if packet is not None:
                             x.replies.put_nowait(packet)
         except Exception as error:
@@ -380,8 +430,10 @@ class Scheduler:
         if job.cancel.is_set():
             if job.sent:
                 print("cancel", slot, file=self.writer, flush=True)
-                if self._read() != ["cancelled", str(slot)]:
+                data = self._read()
+                if data[:2] != ["cancelled", str(slot)]:
                     raise RuntimeError("cancellation mismatch")
+                job.hint = job.checkpoint(data[2:])
             return True, None
         if not job.sent:
             job.sent = True
@@ -425,8 +477,9 @@ class Scheduler:
         if tokens[-1] != 1 and job.count < limit:
             return False, (tokens, None)
         data = self._read()
-        if len(data) != 4 or data[0] != "time":
+        if len(data) < 4 or data[0] != "time":
             raise RuntimeError("missing timing record")
+        job.hint = job.checkpoint(data[4:])
         timing = dict(prompt_seconds=float(data[1]), decode_seconds=float(data[2]),
                       cache_n=int(data[3]), queue_seconds=job.admitted-job.created)
         if self.profiling:

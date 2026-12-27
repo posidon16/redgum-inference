@@ -14,6 +14,18 @@ class DraftPages(unittest.TestCase):
 #include <memory>
 using namespace flash;
 int main(){
+    // Budget is shared between two ranks. A release drops the credit
+    // to zero and subsequent prompts may rebuild the immutable prefix.
+    constexpr size_t guard=14ull<<30,chunk=4096;
+    assert(draft_room_limit(guard-1,0,chunk)==0);
+    assert(draft_room_limit(guard+4*chunk-1,0,chunk)==0);
+    assert(draft_room_limit(guard+4*chunk,0,chunk)==chunk);
+    assert(draft_room_limit(guard,12*chunk,chunk)==11*chunk);
+    assert(draft_room_limit(guard+8*chunk,12*chunk,chunk)==15*chunk);
+    assert(draft_room_limit(guard+8*chunk,0,chunk)==3*chunk);
+    assert(draft_room_limit(guard+130*chunk,0,chunk)==54*chunk);
+    assert(draft_room_limit(guard,60*chunk,chunk)==54*chunk);
+
     size_t retained=0,written=0,calls=0;
     auto read=[&](size_t pos,size_t n){
         assert(pos==retained && n && n<=16);

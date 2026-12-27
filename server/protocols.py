@@ -103,10 +103,19 @@ def anthropic_turns(body):
         blocks, calls, thoughts = [], [], []
         for p in content:
             if p["type"] == "tool_result" and role == "user":
-                if blocks:
-                    yield dict(role=role, content=parts(blocks))
-                    blocks = []
-                yield dict(role="tool", tool_call_id=p["tool_use_id"], content=parts(p.get("content", "")))
+                # Keep parallel results together before any follow-up text.
+                # The model template has no is_error field on a tool turn.
+                failed = p.get("is_error", False)
+                if type(failed) is not bool:
+                    raise ValueError("Invalid tool error flag")
+                value = p.get("content")
+                result = "" if value is None else parts(value)
+                if failed:
+                    if isinstance(result, str):
+                        result = "Tool error\n" + result
+                    else:
+                        result.insert(0, dict(type="text", text="Tool error"))
+                yield dict(role="tool", tool_call_id=p["tool_use_id"], content=result)
             elif p["type"] == "tool_use" and role == "assistant":
                 calls.append(call(p["id"], p["name"], p["input"]))
             elif p["type"] in ("thinking", "redacted_thinking") and role == "assistant":

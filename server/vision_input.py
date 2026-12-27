@@ -95,7 +95,11 @@ def image_header(raw, fmt):
     try:
         image = Image.open(io.BytesIO(raw), formats=[fmt])
         try:
-            shape = grid(*image.size)
+            # Count positions using the same axes as the oriented pixels.
+            size = image.size
+            if image.getexif().get(274) in (5, 6, 7, 8):
+                size = size[::-1]
+            shape = grid(*size)
             if getattr(image, "is_animated", False):
                 raise ValueError("Animated images are unsupported")
         except Exception:
@@ -125,6 +129,7 @@ def decode(raw, fmt):
     try:
         image, (h, w) = image_header(raw, fmt)
         with image:
+            ImageOps.exif_transpose(image, in_place=True)
             rgb = ImageOps.pad(image.convert("RGB"), (14*w, 14*h), color=(127, 127, 127))
     except (OSError, SyntaxError, Image.DecompressionBombError, OverflowError) as exc:
         raise ValueError("Invalid or oversized image") from exc

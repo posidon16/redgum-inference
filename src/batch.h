@@ -19,7 +19,8 @@ struct Prompt {
 };
 void capture_prompt_mean(U*,Prompt,int,Stream);
 void prompt_begin(Prompt,Stream);
-void prompt_attention(Prompt,const Layer&,Stream);
+void prompt_index(Prompt,const Layer&,Stream,int,int);
+void prompt_values(Prompt,const Layer&,Stream);
 void prompt_route(Prompt,const Layer&,Stream);
 void vision_route(Prompt,const Layer&,Stream,const float*,const B*);
 void prompt_shared(Prompt,const Layer&,const float*,Stream);

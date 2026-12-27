@@ -6,11 +6,9 @@ All 15,360 routed experts keep their **MXFP4** weights and scales. The dense pro
 
 The main checkpoint takes **473.63 GiB** on disk, down from 641.87 GiB in v0.1.0. The two GPUs share the work with the CPU. Redgum keeps frequently used experts in the GPUs’ **64 GiB of combined VRAM**, holds the remaining experts in system RAM and reads rows from the **195.32 GiB** Engram table on NVMe as needed.
 
-**New in v0.4.0** · DSpark now speeds up sampled replies.
+**New in v0.5.0** · Redgum reads long prompts faster. In our 256K writing test, processing 261,888 input tokens took **181 seconds**, down from **251 seconds** on v0.4.0. That saves about 70 seconds before generation starts. We also fixed a case where a short side question could clear the cached history of the main chat.
 
-> **Upgrading from v0.3.0** · If your client leaves these settings unset, chat now uses **temperature 1.0 and medium thinking**. In v0.3.0 it used temperature 0 with thinking off. Top-p stays at 1.0 and concurrent generation remains opt-in.
->
-> You can [keep the v0.3.0 chat defaults](#upgrading-from-v020-or-v030) or [override them per request](docs/clients.md#generation-controls-in-v040). Setting temperature to 0 alone leaves thinking enabled.
+> **Upgrading from v0.4.0?** Keep your existing model files and client settings. [Rebuild and restart both services](#upgrading-from-v040). Chat still defaults to temperature 1.0, top-p 1.0 and medium thinking. Concurrent generation remains opt-in.
 
 ### Reference system
 
@@ -29,44 +27,45 @@ CPU placement and SSD temperature monitoring depend on the machine's layout. Che
 
 | Workload | Prompt tokens/s | Generated tokens/s |
 |---|---:|---:|
-| 35 mixed prompts, greedy, thinking off | 928 | 62.69 |
-| 35 mixed prompts, temperature 1.0, thinking off | 912 | 61.59 |
-| Four prompts, medium thinking, 512-token limit | 59 | 58.89 |
-| Four shorter tasks, medium thinking, up to 2,048 tokens | 58 | 66.60 |
-| Full 256K context, prose, greedy | 1,033 | 41.24 |
+| 35 mixed prompts, greedy, thinking off | 979 | 62.86 |
+| 35 mixed prompts, temperature 1.0, thinking off | 985 | 62.08 |
+| Four prompts, medium thinking, 512-token limit | 59 | 58.93 |
+| Four shorter tasks, medium thinking, up to 2,048 tokens | 57 | 66.51 |
+| Full 256K context, prose, greedy | 1,450 | 42.11 |
 
-Generation rates count reasoning and answer tokens after the first token of each reply. The two medium-thinking rows use temperature 1.0 and top-p 1.0. The 512-token test ranged from **58.01 to 60.63 tokens/s** across three seed sets. In 11 of 12 replies, the model used the entire allowance for reasoning.
+Generation rates count reasoning and answer tokens after the first token of each reply. Prompt rates include setup work, which takes a larger share of the time on short inputs.
 
-All 12 replies on the shorter tasks finished naturally. The median wait was **1.05 seconds** for the first streamed text, **4.85 seconds** for the first visible answer text and **6.41 seconds** for the complete reply.
-
-Prompt rates include setup work, which takes a larger share of the time on short inputs. The 256K test used 261,888 input tokens and generated 256 more. See the [workloads, settings and latency measurements](docs/sampled-reasoning.md#single-user-results).
+Both medium-thinking tests used temperature 1.0 and top-p 1.0. With a 512-token limit, 11 of the 12 prompt and seed combinations used the entire allowance for reasoning. On the shorter tasks with 2,048 tokens available, all 12 finished naturally. The median wait was **1.05 seconds** for the first streamed text, **4.83 seconds** for the first visible answer and **6.38 seconds** for the complete reply.
 
 ### Concurrent generation
 
 | Active clients | Mean tokens/s per client | Combined tokens/s |
 |---|---:|---:|
-| 1 | 60.58 | 60.58 |
-| 2 | 32.47 | 64.94 |
-| 3 | 21.43 | 64.30 |
-| 4 | 19.05 | 76.22 |
+| 1 | 60.36 | 60.36 |
+| 2 | 32.11 | 64.22 |
+| 3 | 21.48 | 64.45 |
+| 4 | 19.00 | 76.01 |
 
-We used the optional adaptive scheduler, temperature 1.0, medium thinking and a 512-token limit. The one-client row runs all four prompts in sequence with the original seeds. With more clients we count only the time when everyone was generating. In this sweep the model spent the full 512 tokens on reasoning. A separate test with four complete replies reached **69.41 tokens/s combined**. Long incoming prompts can interrupt other streams.
+We used the optional adaptive scheduler, temperature 1.0, medium thinking and the original seeds. One client ran the four prompts in sequence. For multiple clients, we counted only the time when everyone was generating. In this test all 512 tokens went to reasoning.
 
-[All 40 combinations of temperature, thinking and client count](docs/concurrency.md#v040-results) · [How to enable concurrency](docs/hardware.md#concurrency)
+For a measure that includes the wait for the final answer, we also ran four shorter tasks together with up to 2,048 tokens each. All 32 replies across eight groups finished naturally. From the first request to the last completion, Redgum averaged **61.69 generated tokens/s combined**, including time spent reading the prompts. A stream can pause while another request starts.
 
-### Sampled generation compared with v0.3.0
+[All 40 combinations of temperature, thinking and client count](docs/concurrency.md#v050-results) · [Latency and trade-offs](docs/benchmarks-v0.5.0.md#streaming-with-four-clients) · [How to enable concurrency](docs/hardware.md#concurrency)
 
-We replayed the same three public prompts for code, prose and maths with medium thinking, top-p 1.0 and fixed seeds. Each reply had a 256-token limit. The output matched in every case. The v0.3.0 measurements come from an earlier run on the same hardware.
+### Prompt processing compared with v0.4.0
 
-| Temperature | v0.3.0 tokens/s | v0.4.0 tokens/s | Change |
-|---:|---:|---:|---:|
-| 0.0 | 53.42 | 55.41 | +3.7% |
-| 0.2 | 32.60 | 58.50 | +79.4% |
-| 0.5 | 32.81 | 57.95 | +76.6% |
-| 0.7 | 32.36 | 58.48 | +80.7% |
-| 1.0 | 32.54 | 58.97 | **+81.2%** |
+We reran both versions on the same hardware with prefix reuse disabled. Each prompt used project files as background for a coding or writing task. The table shows **prompt tokens/s**. The largest prompt leaves 256 positions for the reply in the 262,144-token context.
 
-[Reproduce the public test](docs/sampled-reasoning.md#reproduce-the-public-tests) · [Earlier v0.2.0 and v0.3.0 results](docs/concurrency.md#single-user-release-check)
+| Input tokens | Code, v0.4.0 → v0.5.0 | Prose, v0.4.0 → v0.5.0 |
+|---:|---:|---:|
+| 9,216 | 1,306 → 1,412 | 1,295 → 1,398 |
+| 36,864 | 1,305 → 1,392 | 1,295 → 1,396 |
+| 128,000 | 1,246 → 1,514 | 1,244 → 1,509 |
+| 261,888 | 1,047 → 1,456 | 1,043 → 1,450 |
+
+At full context, Redgum processed **39% more prompt tokens per second** on both tasks. Generation speed stayed close to v0.4.0. Both versions produced identical output on all eight cases.
+
+[Measurements and test commands](docs/benchmarks-v0.5.0.md) · [v0.3.0 vs v0.4.0 sampling results](docs/sampled-reasoning.md#same-prompts-and-seeds-on-both-versions) · [Earlier results](docs/concurrency.md#single-user-release-check)
 
 ## How it works
 
@@ -74,8 +73,8 @@ A Python server handles the client APIs. A C++20 worker runs the model using CPU
 
 [![Redgum architecture showing the API server, inference worker, prefix cache, DeepSeek, DSpark and how the GPUs, CPU and SSD share the work](docs/architecture.svg)](docs/architecture.svg)
 
-1. **Find what changed.** The [API adapter](server/adapter.py) formats the conversation and tools, then sends token IDs to the worker. The [prefix cache](src/prefix_cache.hpp) restores attention state for the matching part of the conversation. This is why a follow-up can start quickly even in a long chat.
-2. **Read the prompt.** The [prompt processor](src/prompt.hpp) handles new input in chunks of up to 16,384 tokens. Recent token sequences determine which rows of DeepSeek's Engram table are needed. [Background readers](src/engram_reads.hpp) fetch those rows from the SSD while other computation continues.
+1. **Find what changed.** The [API adapter](server/adapter.py) formats the conversation and tools, then sends token IDs to the worker. The [prefix cache](src/prefix_cache.hpp) restores attention state for matching tokens. The [scheduler](server/scheduler.py) now tracks how much history the worker actually kept, so it can preserve the original conversation across a short side question when both fit.
+2. **Read the prompt.** The [prompt processor](src/prompt.hpp) handles up to 16,384 tokens at a time. [Background readers](src/engram_reads.hpp) fetch the needed Engram rows from the SSD. For long prompts, the two GPUs [divide the work](src/index_split.hpp) of selecting which earlier positions each token should attend to.
 3. **Split the work.** In each of the 40 layers, the model picks six of 384 experts for the current token. Redgum runs all six plus a shared expert. Initially, 2,384 routed experts live on the GPUs and 12,976 in host RAM. [Placement](src/chat_placement.hpp) adapts to the experts used by the conversation. The GPUs handle attention and dense projections while the CPU and GPUs share expert computation.
 4. **Generate the reply.** [DSpark](src/draft_policy.hpp) guesses up to five tokens ahead. The [main model](src/block_trial.hpp) checks several positions together. For sampled replies, Redgum draws each token from the main model in order. At the first mismatch it sends the sampled token and discards the unused guesses. The worker [adjusts how far ahead to guess](docs/sampled-reasoning.md#how-sampled-verification-works). While the GPUs process attention, CPU threads start reading weights for the experts the model is likely to use next. The server streams reasoning, visible text and tool calls separately.
 
@@ -83,11 +82,15 @@ By default the worker generates one reply at a time. Enable [concurrent inferenc
 
 ## How to build it
 
+### Upgrading from v0.4.0
+
+Keep your native checkpoint, DSpark draft, tokenizer and optional vision weights. Update the source, run `scripts/install.sh` with your usual `SDK` setting and [restart both services](#start-the-server). Add `--vision` if you use screenshots. No model conversion or client configuration changes are needed for a standard v0.4.0 setup.
+
 ### Upgrading from v0.2.0 or v0.3.0
 
-Reuse your native checkpoint, DSpark draft and tokenizer. After updating the source, run `scripts/install.sh` with your usual `SDK` setting. Add `--vision` if you use screenshots. Skip model conversion and [restart both services](#start-the-server).
+Follow the [same rebuild steps](#upgrading-from-v040). Starting in v0.4.0, chat defaults to temperature 1.0 and medium thinking when the client leaves them unset. To keep greedy chat with thinking off, set `REDGUM_TEMPERATURE=0` and `REDGUM_REASONING_EFFORT=none` in both service environments.
 
-To keep greedy chat with thinking off, set `REDGUM_TEMPERATURE=0` and `REDGUM_REASONING_EFFORT=none` in both service environments. A client can override either setting independently. Reasoning counts towards the output limit, so allow space for the answer when thinking is on.
+Clients can [override either setting](docs/clients.md#generation-controls) per request. Setting temperature to 0 alone leaves thinking enabled. Reasoning counts towards the output limit, so allow space for the answer.
 
 ### Build the worker
 

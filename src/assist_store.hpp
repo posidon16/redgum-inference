@@ -4,6 +4,7 @@
 #include "context_size.h"
 #include "mx_layout.h"
 #include <algorithm>
+#include <span>
 namespace flash {
 // Prompt-only device buffers hold independent immutable copies during
 // generation. Logical IDs survive CPU pool swaps. Rank threads only read
@@ -29,6 +30,13 @@ public:
         // Leave a full verifier group of padding above the request.
         return !protected_history && prompt>0 && generated>0 &&
                prompt<=reserved-6 && generated<=reserved-6-prompt;
+    }
+    // An idle slot can still own compressed rows. Apply the six-row
+    // margin to active jobs in physical coordinates, including the base.
+    static bool can_lend(int base,int extent,int prompt,int generated,bool protected_history){
+        if(!extent)return true;
+        if(base+extent>reserved || protected_history)return false;
+        return (!prompt && !generated) || fits(base+prompt,generated,false);
     }
     // Call once after the fixed prompt buffers have been added. The
     // four histories live in layers 2, 8, 14 and 20. Other layers alias
@@ -80,6 +88,12 @@ public:
         clock=0;hits=saved=uploads=overflow=0;
     }
     void layer(){++clock;}
+    // A drained prompt can reuse just the high history rows. The ordinary
+    // slots overlap live prompt tensors and must stay out of this span.
+    std::span<u8* const> staging(int r)const{
+        require(r>=0 && r<2 && extended() && !heat && active==ordinary[r],"live decode cache");
+        return {dev[r]+ordinary[r],size_t(limit[r]-ordinary[r])};
+    }
     u8* address(int r,int slot)const{
         if(slot<0 || slot>=size())throw std::runtime_error("inactive assist address");
         return dev[r][slot];

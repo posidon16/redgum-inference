@@ -19,16 +19,21 @@ __global__ void route_outputs(const U* y,const int* items,U* slots){
 void projected_gate(const B*,const U*,U*,U*,int,Stream);
 void prompt_expert(Prompt p,const B* w,int first,int count,const float* lut,Stream s){
     int* ids=p.items+first;
-    route_inputs<<<dim3(20,count),256,0,s>>>(p.x,ids,p.query);
-    if(count>256)projected_gate(w,p.query,p.weights,p.temp,count,s);
-    else{
-        expand_mx(w,p.weights,2304,5120,s);
-        matrix_product(p.query,p.weights,p.temp,count,2304,5120,count<=64?0:count<512?1:2,s);
+    if(count<=256){
+        // Each item names a distinct (token, route) slot. Write that
+        // slot directly and leave the six-way accumulation in order.
+        gather_expert(w,p.weights,p.x,ids,p.query,count,s);
+        matrix_product(p.query,p.weights,p.temp,count,2304,5120,count<=64?0:1,s);
+        activate_batch<<<dim3(5,count),256,0,s>>>(p.temp,p.low,1152,lut);
+        scatter_expert(p.low,p.weights+2304*5120,p.scratch,ids,count,s);
+    }else{
+        route_inputs<<<dim3(20,count),256,0,s>>>(p.x,ids,p.query);
+        projected_gate(w,p.query,p.weights,p.temp,count,s);
+        activate_batch<<<dim3(5,count),256,0,s>>>(p.temp,p.low,1152,lut);
+        expand_mx(w+2*mx::Active::matrix,p.weights,5120,1152,s);
+        matrix_product(p.low,p.weights,p.query,count,5120,1152,3,s);
+        route_outputs<<<dim3(20,count),256,0,s>>>(p.query,ids,p.scratch);
     }
-    activate_batch<<<dim3(5,count),256,0,s>>>(p.temp,p.low,1152,lut);
-    expand_mx(w+2*mx::Active::matrix,p.weights,5120,1152,s);
-    matrix_product(p.low,p.weights,p.query,count,5120,1152,count<=32?0:count<128?1:3,s);
-    route_outputs<<<dim3(20,count),256,0,s>>>(p.query,ids,p.scratch);
 }
 __global__ void accumulate_prompt(Prompt p){
     int t=blockIdx.y,i=blockIdx.x*256+threadIdx.x;

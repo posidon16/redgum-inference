@@ -13,9 +13,9 @@ The same synthetic screenshot contained two numbers, 427 and 472. The CLI tests 
 | Cline CLI 3.0.77 | Editor protocol | Unverified | The isolated editor session required account authentication before inference |
 | Continue, Cursor, Open WebUI | Depends on client configuration | Untested | Client must support a custom local endpoint and send image parts |
 
-## Generation controls in v0.4.0
+## Generation controls
 
-The server uses **temperature 1.0, top_p 1.0 and medium thinking** when the client omits those settings. The sampling defaults match the [DeepSeek model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference). A request can override them without restarting the engine. In particular, temperature zero selects greedy decoding and leaves the thinking mode unchanged.
+The defaults are unchanged from v0.4.0. The server uses **temperature 1.0, top_p 1.0 and medium thinking** when the client omits those settings. The sampling defaults match the [DeepSeek model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference). A request can override them without restarting the engine. In particular, temperature zero selects greedy decoding and leaves the thinking mode unchanged.
 
 | API | Effort example | Turn thinking off | Reasoning output |
 |---|---|---|---|
@@ -26,6 +26,12 @@ The server uses **temperature 1.0, top_p 1.0 and medium thinking** when the clie
 Redgum also accepts `thinking.type` set to `enabled` for Messages. The local model uses an effort level. Anthropic-specific thinking token budgets do not set a separate limit and local blocks have an empty signature. Include the returned assistant history when sending a tool result. The adapter keeps reasoning separate from visible text and parses tool calls only in the visible output.
 
 The pinned DeepSeek template maps `minimal` and `low` to 50, `medium`, `high` and `xhigh` to 75, and `max` to 100. These are effort levels, not token counts. Chat Completions accepts an integer from 1 through 100 for finer control, subject to client validation. The template options `chat_template_kwargs.enable_thinking`, `thinking` and `thinking_mode` remain available. Set `reasoning_effort` to `none` to turn thinking off. When switching modes, remove conflicting template options from the request.
+
+### Client compatibility in v0.5.0
+
+For Chat Completions, v0.5.0 treats `null` as omitted for `seed`, `top_p`, `n`, `stream_options`, `max_tokens` and `max_completion_tokens`. Set one positive output limit. If a client sends both limit fields with different values, the request fails.
+
+For Messages, `is_error: true` on a tool result marks the failure in the prompt. Results from parallel calls stay together before follow-up text. When two jobs use the same tool, include distinct job names in the arguments and results so the model can tell them apart.
 
 ### Choosing the output limit
 

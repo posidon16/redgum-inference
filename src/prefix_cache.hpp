@@ -164,6 +164,12 @@ public:
         for(auto& m:marks)end=std::max(end,m.n);
         return (end+127)&~127;
     }
+    // A completed request can retain accepted output and up to two
+    // marker rows. Return exactly the committed suffix for placement.
+    std::span<const int> retained_tail(int prompt)const{
+        require(prompt>=0 && size_t(prompt)<=history.size(),"invalid retained prefix");
+        return std::span<const int>(history).subspan(prompt);
+    }
     void restrict_to(int available){
         // Host backups can restore more rows than the caller's new request.
         if(int(history.size())>available)clear();

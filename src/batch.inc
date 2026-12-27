@@ -148,7 +148,7 @@ __global__ void score_batch(Prompt p,const U* keys,int first,int ratio,int layer
     if(n<=512 || int(blockIdx.x)*8>=n)return;
     score_impl(p.temp+4096*t,p.scratch+32*t,p.keep+t*flash256::mask_words,p.idx[blockIdx.y].scores,keys,n,layer>20 && n>16384);
 }
-__global__ void filter_batch(Prompt p,int first){
+template<bool compact=false> __global__ void filter_batch(Prompt p,int first){
     int t=first+blockIdx.x,n=p.start+t+1;
     if(n<=16384)return;
     Index* idx=p.idx+blockIdx.x;
@@ -159,13 +159,39 @@ __global__ void filter_batch(Prompt p,int first){
         idx->blocks[i]=i==count-1?INFINITY:v;
     }
     __syncthreads();
-    select_body<true>(idx->blocks,count,2048,p.keep+t*flash256::mask_words);
+    select_body<!compact>(idx->blocks,count,2048,p.keep+t*flash256::mask_words);
+}
+// Reuse the block-score workspace after layer 20. Removing masked
+// scores preserves ties by original position because the list is sorted.
+// If the cutoff itself can include masked (-inf) entries, replay the
+// full selector so even nonfinite inputs obey the original tie rule.
+__global__ void select_survivors(Prompt p,int first){
+    int t=first+blockIdx.x,n=p.start+t+1;
+    auto* idx=p.idx+blockIdx.x;
+    const int* kept=p.keep+t*flash256::mask_words;
+    int* selected=p.selected+t*512;
+    int count=surviving_rows(kept,n);
+    select_body<false>(idx->blocks,count,512,selected);
+    __syncthreads();
+    int i=threadIdx.x;
+    int a=selected[i],b=selected[i+256];
+    bool edge=order(idx->blocks[a])<=order(-INFINITY) || order(idx->blocks[b])<=order(-INFINITY);
+    if(__syncthreads_or(edge)){
+        for(int j=i;j<n;j+=256)idx->scores[j]=-INFINITY;
+        __syncthreads();
+        for(int j=i;j<count;j+=256)idx->scores[unpack_position(kept,j)]=idx->blocks[j];
+        __syncthreads();
+        select_body<false>(idx->scores,n,512,selected);
+    }else{
+        selected[i]=unpack_position(kept,a);
+        selected[i+256]=unpack_position(kept,b);
+    }
 }
 __global__ void select_batch(Prompt p,int first,int ratio){
     int t=first+blockIdx.x,n=(p.start+t+1)/ratio;
     if(n>512)select_body<false>(p.idx[blockIdx.x].scores,n,512,p.selected+t*512);
 }
-static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s){
+static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s,int lo,int hi){
     const int k=p.n/ratio,base=p.start/ratio;
     if(l.compressor){
         matrix_product(p.x,l.compressor,ratio==2?p.scratch:p.temp,p.n,512*ratio,5120,2,s);
@@ -182,19 +208,47 @@ static void compressed_batch(Prompt p,const Layer& l,int ratio,Stream s){
     matrix_product(p.low,l.iq,p.temp,p.n,4096,1280,3,s);
     index_rotate<<<dim3(32,p.n),128,0,s>>>(p.temp,p.temp,p.start,1);
     matrix_product(p.x,l.iweights,p.scratch,p.n,32,5120,0,s);
-    for(int first=0;first<p.n;first+=64){
-        int num=p.n-first<64?p.n-first:64;
+    for(int first=lo;first<hi;first+=64){
+        int num=hi-first<64?hi-first:64;
         int end=(p.start+first+num)/ratio;
         if(end<=512)continue;
+        // Choose the compact layout for whole tiles only. The layer
+        // writing the block list and all consumers use the same test.
+        if((p.mode&1) && l.index>20 && p.start+first>=16384){
+            score_matrix<false,true><<<dim3(128,num),128,0,s>>>(p,l.keys,first,ratio,l.index);
+            select_survivors<<<num,256,0,s>>>(p,first);
+            continue;
+        }
         if(p.mode&1)score_matrix<<<dim3((end+127)/128,num),128,0,s>>>(p,l.keys,first,ratio,l.index);
         else score_batch<<<dim3((end+7)/8,num),256,0,s>>>(p,l.keys,first,ratio,l.index);
-        if(l.index==20 && end>16384)filter_batch<<<num,256,0,s>>>(p,first);
+        if(l.index==20 && end>16384){
+            if((p.mode&1) && p.start+first>=16384)filter_batch<true><<<num,256,0,s>>>(p,first);
+            else filter_batch<<<num,256,0,s>>>(p,first);
+        }
         select_batch<<<num,256,0,s>>>(p,first,ratio);
     }
 }
-void prompt_attention(Prompt p,const Layer& l,Stream s){
+// Before the attention projections the query buffer is free. Pack the
+// inputs there and stream each native Engram weight panel directly
+// into the 64 MiB expansion buffer. The output consumes all of scratch.
+static void engram_panels(Prompt p,Quant w,Stream s){
+    constexpr int width=6144,cols=25600;
+    constexpr int step=(32*1024*1024)/width/256*256;
+    static_assert((size_t(step)*width)<=32*1024*1024);
+    static_assert(cols%256==0);
+    if(w.width!=width || w.rows!=cols || w.bits!=mx8 || p.n<2048){
+        prompt_dense(w,p.x,p.scratch,p.weights,p.n,s);
+        return;
+    }
+    for(int first=0;first<cols;first+=step){
+        int count=std::min(cols-first,step);
+        panel_mx8<<<dim3(width/128,count/16),256,0,s>>>(w,reinterpret_cast<NativeVec*>(p.weights),first);
+        runpanel(p.x,nullptr,p.scratch+first,p.query,p.weights,p.n,count,width,width,cols,width,s);
+    }
+}
+void prompt_index(Prompt p,const Layer& l,Stream s,int lo,int hi){
     if(l.gate){
-        prompt_dense(l.ngram,p.x,p.scratch,p.weights,p.n,s);
+        engram_panels(p,l.ngram,s);
         engram_update<<<dim3(4,p.n),256,0,s>>>(p.f,l.gate,p.scratch);
     }
     connect_batch(p,l.attn,s);
@@ -213,7 +267,10 @@ void prompt_attention(Prompt p,const Layer& l,Stream s){
     prompt_panels(p,l.kv,p.x,keys,s);
     rms<512><<<p.n,256,0,s>>>(keys,l.kv_norm);
     window_batch<<<p.n,512,0,s>>>(keys,l.ring,p.start,p.n,ratio>0);
-    if(ratio)compressed_batch(p,l,ratio,s);
+    if(ratio)compressed_batch(p,l,ratio,s,lo,hi);
+}
+void prompt_values(Prompt p,const Layer& l,Stream s){
+    int ratio=l.index<2?0:l.index<20?2:1;
     if((p.mode&2) && p.n>=2)matrix_attention(p,l,ratio,s);
     else attend<0><<<dim3(32,p.n),256,0,s>>>(p.query,l.sink,p.window,l.compressed,p.selected,p.start,ratio,p.start);
     // The two output projections both have width 4096. Offset each

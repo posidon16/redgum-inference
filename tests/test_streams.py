@@ -87,6 +87,87 @@ class Allocation(unittest.TestCase):
             self.assertEqual((req.base, req.extent), (65536*i, 65536))
             active.append(req)
 
+    def test_side_branch_across_growth_boundary(self):
+        prefix = [18]*8000
+        previous = Hint(1, 0, 8320, prefix+[19]*194)
+        branch = Request((prefix+[20]*64, 128, 0, 1, 12), True, ())
+        hints = {1: previous}
+        self.assertTrue(reserve(branch, [], 32768, hints))
+        self.assertEqual((branch.slot, branch.extent), (1, 8320))
+        self.assertTrue(branch.warm)
+        self.assertNotIn(1, hints)
+        # Protection leaves the original conversation, even on cancellation.
+        self.assertIs(branch.checkpoint(["8320", "1"]), previous)
+        self.assertIsNone(branch.checkpoint([]))
+
+    def test_small_arrivals_leave_room_for_the_next_turn(self):
+        # The worker releases unused generation rows after finishing.
+        # They aren't live, but immediately placing a short client there
+        # strands a much larger chat even on a mostly idle server.
+        for size in (8192, 8704):
+            shared = [4]*7738
+            main = Request((shared+[5]*(size-len(shared)-64), 2048, 1, 1, 0), True, ())
+            self.assertTrue(reserve(main, [], 262144, {}))
+            main.count = 54
+            hint = main.checkpoint([str(size), "0"]+["7"]*53)
+            hints = {0: hint}
+            active = []
+            for short in (80, 73):
+                peer = Request(([11]*short, 640, 1, 1, short), True, ())
+                self.assertTrue(reserve(peer, active, 262144, hints))
+                self.assertGreaterEqual(peer.base, size+2048)
+                active.append(peer)
+            side = Request((shared+[6]*21, 2048, 1, 1, 1), True, ())
+            self.assertTrue(reserve(side, active, 262144, hints))
+            self.assertEqual((side.slot, side.base, side.warm), (0, 0, True))
+            hints[0] = side.checkpoint([str(size), "1"])
+            resume = Request((main.params[0]+[8]*18, 2048, 1, 1, 2), True, ())
+            self.assertTrue(reserve(resume, active, 262144, hints))
+            self.assertEqual((resume.slot, resume.base, resume.warm), (0, 0, True))
+            # The extra gap is optional. Reuse it if it is the only fit.
+            last = Request(([9]*80, 640, 1, 1, 0), True, ())
+            self.assertTrue(reserve(last, [], size+768, {0: hint}))
+            self.assertEqual((last.slot, last.base), (1, size))
+
+    def test_confirmed_tail_and_effective_extent(self):
+        prompt = [9]*2048
+        req = Request((prompt, 8192, 1, 1, 4), True, ())
+        self.assertTrue(reserve(req, [], 262144, {}))
+        req.count = 901
+        # History includes 900 committed tokens plus two previewed markers.
+        hint = req.checkpoint(["3072", "0"] + ["13"]*900 + ["1", "128803"])
+        self.assertEqual((len(hint.ids), hint.extent), (2950, 3072))
+        self.assertEqual(len(prompt), 2048)
+        for n in (150, 151):
+            follow = Request((hint.ids+[42]*n, 32, 0, 1, 4), True, ())
+            self.assertTrue(reserve(follow, [], 262144, {req.slot: hint}))
+            self.assertEqual(follow.warm, n==150)
+            self.assertEqual(follow.slot, req.slot)
+        for record in (["65536", "0"], ["2010", "0"], ["2048","0","11"],
+                       ["3072", "0", "-1"], ["3072", "2"], ["3072"]):
+            with self.assertRaises(RuntimeError):
+                req.checkpoint(record)
+
+    def test_hint_image_identity(self):
+        first = SimpleNamespace(h=2, w=3, digest="a")
+        req = Request(([7]*512, 128, 0, 1, 4), True, ((10, first),))
+        self.assertTrue(reserve(req, [], 16384, {}))
+        hint = req.checkpoint(["512", "0"])
+        self.assertEqual(hint.score(req), 512)
+        other = SimpleNamespace(h=2, w=3, digest="b")
+        self.assertEqual(hint.score(Request(req.params, True, ((10, other),))), 0)
+        self.assertEqual(hint.score(Request(req.params, True, ())), 0)
+
+    def test_branch_keeps_short_reservation_under_pressure(self):
+        p = [13]*8000
+        old = Hint(0, 0, 8320, p+[14]*194)
+        active = job(4096)
+        active.slot, active.base = 1, 8192
+        # A stale large hint must not make us overlap live rows.
+        branch = Request((p+[15]*64, 128, 1, 1, 0), True, ())
+        self.assertTrue(reserve(branch, [active], 12288, {0: old}))
+        self.assertEqual((branch.base, branch.extent), (0, 8192))
+
     def test_retain_and_evict(self):
         hints = {0: Hint(0, 0, 512, [1]*512)}
         small = job(10)
